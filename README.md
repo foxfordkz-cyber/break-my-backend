@@ -92,6 +92,12 @@ A valid incoming `X-Request-ID` (1–64 letters, digits, `.`, `_` or `-`) is kep
 else is replaced with a new id. Either way it comes back in the `X-Request-ID` response
 header. The Dockerfile runs uvicorn with `--no-access-log`, so this is the only access line.
 
+## SLOs
+
+[docs/SLO.md](docs/SLO.md) proposes three SLOs (`/health` availability, `/chaos/pay`
+latency and errors) with the PromQL that computes them from `/metrics`. The targets are
+proposals: nothing scrapes the deployment yet, so none of them is measured.
+
 ## Load test
 
 `loadtest/locustfile.py` (Locust is a dev dependency only) has three scenarios: ten
