@@ -1,0 +1,41 @@
+# Fault-injection matrix
+
+Each row is a fault, what the service does about it, and the test that injects the fault
+and checks that behaviour. `tests/test_faults_doc.py` fails if a row has no test link or
+links to a test that doesn't exist.
+
+Faults are injected in-process: a fake clock (`tests/conftest.py`), a replaced
+`simulated_upstream`, or concurrent requests through `httpx.ASGITransport`. Nothing here
+needs a network or real sleeps longer than 10 ms.
+
+| Fault | Injected by | Expected behaviour | Test |
+| --- | --- | --- | --- |
+| Upstream hangs (timeout) | upstream that sleeps 60 s, `upstream_timeout_s=0.01` | Call is cancelled, `504`. It counts as a breaker failure: after 3, the breaker opens and the next call gets `503` without reaching the upstream | [`test_upstream_timeout_is_504_and_opens_the_breaker`](../tests/test_faults.py) |
+| SSE client never disconnects (timeout) | fake clock that moves 20 s per read | Stream sends `event: bye` at the 60 s TTL and frees its slot | [`test_stream_ends_at_ttl_and_frees_its_slot`](../tests/test_stream_and_http.py) |
+| Stream slot leaked, cleanup never ran | 20 slots with a passed deadline | Expired slots are dropped on the next connect, so the new stream gets `200` | [`test_expired_slots_are_reclaimed`](../tests/test_stream_and_http.py) |
+| Too many open streams | 20 live slots | `503` with `Retry-After` = seconds until the oldest slot expires | [`test_extra_stream_is_rejected_with_503`](../tests/test_stream_and_http.py) |
+| Upstream returns errors (500s) | `{"fail": true}` three times | `502` each; then the breaker opens: `503` with `Retry-After: 10`, upstream not called; after the cooldown one probe runs and a success closes the breaker | [`test_closed_open_half_open_closed`](../tests/test_breaker.py) |
+| Upstream still failing after cooldown | failing probe | Breaker goes back to open | [`test_failed_probe_reopens`](../tests/test_breaker.py) |
+| Occasional upstream error | fail, fail, success, fail | A success resets the failure count; the breaker stays closed | [`test_success_resets_failure_count`](../tests/test_breaker.py) |
+| Payment charge raises | handler that raises | Nothing is stored and the key is free, so a retry charges normally | [`test_failed_handler_is_not_stored_and_frees_the_lock`](../tests/test_pay.py) |
+| Slow upstream, inside the timeout | first upstream call blocks on an event | Other requests get `200` meanwhile (the breaker lock is not held during the call); the slow call returns `200` | [`test_slow_upstream_does_not_block_other_requests`](../tests/test_faults.py) |
+| Many requests while half-open | 5 calls into a half-open breaker | Exactly one probe reaches the upstream; the rest get `CircuitOpen` | [`test_half_open_lets_exactly_one_probe_through`](../tests/test_breaker.py) |
+| Probe cancelled mid-call | probe task cancelled | Half-open is not stuck: the next call is admitted as the probe | [`test_cancelled_probe_does_not_wedge_half_open`](../tests/test_breaker.py) |
+| Duplicate request (retry) | same `Idempotency-Key` and body, twice | `201`, then `200` with `Idempotent-Replayed: true` and the same `payment_id`; one charge | [`test_retry_replays_without_second_charge`](../tests/test_pay.py) |
+| Duplicate requests in parallel | 20 identical requests at once | One `201`, nineteen `200`, one charge | [`test_concurrent_identical_requests_execute_once`](../tests/test_pay.py) |
+| Same key, different body | key reused with another amount | `409`; no second charge | [`test_same_key_different_payload_is_409`](../tests/test_pay.py) |
+| Retry after the key expired | fake clock +3600 s | Key is gone, so the retry charges again (documented 1 h TTL) | [`test_key_expires_after_ttl`](../tests/test_pay.py) |
+| One client floods fresh keys | 100 keys from one IP | `429` after 50 open keys per client; another client's stored payment still replays | [`test_flood_from_one_ip_cannot_evict_another_clients_record`](../tests/test_pay.py) |
+| Fresh keys in parallel | 20 keys at once, cap 5 | Exactly 5 succeed; the cap is counted before the charge awaits | [`test_parallel_fresh_keys_cannot_overshoot_the_per_client_cap`](../tests/test_pay.py) |
+| Wall clock changes (NTP step, DST) | default app clock | State uses `time.monotonic`, which wall-clock changes don't move | [`test_default_clock_ignores_wall_clock_changes`](../tests/test_faults.py) |
+| Clock goes back: rate limit | fake clock −3600 s after draining | No tokens are granted for negative time: `429`, `Retry-After: 1` | [`test_clock_going_back_does_not_refill_the_bucket`](../tests/test_faults.py) |
+| Clock goes back: payment | fake clock −3600 s after a charge | The stored payment still replays; one charge | [`test_clock_going_back_keeps_the_payment_replayable`](../tests/test_faults.py) |
+| Clock goes back: open breaker | fake clock −1000 s while open | `Retry-After` stays at most the 10 s cooldown, and the breaker probes 10 s later | [`test_clock_going_back_while_open_waits_at_most_one_cooldown`](../tests/test_faults.py) |
+
+## Not covered here
+
+- Two workers sharing nothing: duplicates that land on different processes are charged
+  twice with the in-memory state. The Redis backend PR adds a two-worker test for this.
+- A process crash mid-charge: in-memory state is lost with the process.
+- A clock that goes back and then forward again refills the bucket for the whole gap,
+  but never above capacity (5 tokens).
