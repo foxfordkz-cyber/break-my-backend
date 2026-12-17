@@ -17,6 +17,25 @@ headers, state that lives in the process.
 
 CORS allows only `https://foxfordkz-cyber.github.io` and `http://localhost` on any port.
 
+## Security headers and input limits
+
+One ASGI middleware (`src/chaos_api/security.py`) sits inside CORS, so a browser can still
+read its rejections:
+
+- **Body size.** A body over 8 KiB is `413`. It is checked against `Content-Length` first
+  and then counted as it arrives, so a chunked upload with no length is capped too. The
+  largest real body is under 200 bytes.
+- **Content type.** `POST /chaos/upstream`, `/chaos/pay` and `/chaos/query` take only
+  `application/json` (a `charset` parameter is fine). Anything else, or no `Content-Type`
+  at all, is `415`; before this it was a `422` from validation. `POST /chaos/rate-limit`
+  takes no body and still accepts an empty `POST`.
+- **Headers on every response.** `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
+  `Strict-Transport-Security: max-age=31536000`, and
+  `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, except on `/docs`
+  and `/redoc`, which load Swagger UI and ReDoc from a CDN. `Cache-Control: no-store` is
+  added unless the route set its own, so the SSE stream keeps `no-cache`.
+
 ## Try it
 
 ```bash
@@ -56,7 +75,7 @@ Needs [uv](https://docs.astral.sh/uv/).
 ```bash
 uv sync
 uv run uvicorn chaos_api.main:app --reload
-uv run ruff check . && uv run mypy src tests && uv run pytest
+uv run ruff check . && uv run mypy src tests scripts && uv run pytest
 ```
 
 `loadtest/` is linted by ruff but not type-checked: gevent ships no type hints.
@@ -91,6 +110,13 @@ Every request writes one JSON line to stdout through the standard `logging` modu
 A valid incoming `X-Request-ID` (1–64 letters, digits, `.`, `_` or `-`) is kept; anything
 else is replaced with a new id. Either way it comes back in the `X-Request-ID` response
 header. The Dockerfile runs uvicorn with `--no-access-log`, so this is the only access line.
+
+## Fault-injection matrix
+
+[docs/FAULTS.md](docs/FAULTS.md) lists each injected fault (upstream timeouts and errors,
+slow upstream, duplicate requests, clock skew), what the service does, and the test that
+proves it. The simulated upstream is cancelled after `upstream_timeout_s` (2 s by default);
+a timeout returns `504` and counts as a breaker failure, like a `502`.
 
 ## Design decisions
 
@@ -138,6 +164,41 @@ Check this once after deploying, then turn the check off:
    below can be trusted.
 4. Remove `DEBUG_CLIENT_IP`, let it redeploy, and check that `/debug/client-ip` is `404`.
    Then update the "Client IP on Render" item under "Limits" with what you saw.
+
+### Verify a deploy
+
+`scripts/verify_deploy.py` checks a running instance from the outside and prints a
+pass/fail table. It needs only Python 3.12, no `uv sync`:
+
+```bash
+python scripts/verify_deploy.py https://your-service.onrender.com
+```
+
+```text
+check                         result  detail
+GET /health                   PASS    200 {'status': 'ok'}
+rate-limit headers            PASS    200, X-RateLimit-Remaining: 4
+rate-limit 429 + Retry-After  PASS    429 after 5 requests, Retry-After: 1
+idempotent replay             PASS    201 then 200, Idempotent-Replayed: true, same payment_id: True
+409 on key reuse              PASS    same key, other amount: 409
+SSE stream cap                PASS    503 on stream 21, Retry-After: 60
+```
+
+That output is from a local `uvicorn` run; `tests/test_verify_deploy.py` runs the script
+against a real local server in CI. The exit code is `0` only if every row passes.
+
+On Render:
+
+- The free plan sleeps when idle. The first request waits for the cold start, so each
+  request may take up to `--timeout` seconds (90 by default).
+- The script drains your own rate-limit bucket (it refills in 5 s) and stores one test
+  payment under a random `Idempotency-Key`, which counts toward your IP's 50 open keys
+  for an hour.
+- The SSE check opens streams until it gets a `503`, so for a moment every stream slot is
+  taken and a portfolio visitor's live view could get a `503`. It closes them right after.
+  Pass `--skip-sse` to leave the streams alone, and `--max-streams` if the cap was changed.
+- The rate-limit and idempotency rows are only meaningful once the client IP mapping is
+  checked (see "Client IP on Render").
 
 ## Limits and trade-offs
 
