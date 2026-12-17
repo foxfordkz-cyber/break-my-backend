@@ -17,6 +17,25 @@ headers, state that lives in the process.
 
 CORS allows only `https://foxfordkz-cyber.github.io` and `http://localhost` on any port.
 
+## Security headers and input limits
+
+One ASGI middleware (`src/chaos_api/security.py`) sits inside CORS, so a browser can still
+read its rejections:
+
+- **Body size.** A body over 8 KiB is `413`. It is checked against `Content-Length` first
+  and then counted as it arrives, so a chunked upload with no length is capped too. The
+  largest real body is under 200 bytes.
+- **Content type.** `POST /chaos/upstream`, `/chaos/pay` and `/chaos/query` take only
+  `application/json` (a `charset` parameter is fine). Anything else, or no `Content-Type`
+  at all, is `415`; before this it was a `422` from validation. `POST /chaos/rate-limit`
+  takes no body and still accepts an empty `POST`.
+- **Headers on every response.** `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
+  `Strict-Transport-Security: max-age=31536000`, and
+  `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, except on `/docs`
+  and `/redoc`, which load Swagger UI and ReDoc from a CDN. `Cache-Control: no-store` is
+  added unless the route set its own, so the SSE stream keeps `no-cache`.
+
 ## Try it
 
 ```bash
