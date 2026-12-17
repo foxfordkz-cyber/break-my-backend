@@ -92,6 +92,12 @@ A valid incoming `X-Request-ID` (1–64 letters, digits, `.`, `_` or `-`) is kep
 else is replaced with a new id. Either way it comes back in the `X-Request-ID` response
 header. The Dockerfile runs uvicorn with `--no-access-log`, so this is the only access line.
 
+## Design decisions
+
+[docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md) has one section per endpoint: the
+decision, the alternative rejected and why, what breaks at 10× load, and what would change
+for more than one region.
+
 ## Load test
 
 `loadtest/locustfile.py` (Locust is a dev dependency only) has three scenarios: ten
