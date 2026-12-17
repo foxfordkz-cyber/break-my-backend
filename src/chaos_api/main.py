@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .breaker import CircuitBreaker, CircuitOpen
-from .idempotency import IdempotencyStore, KeyReused
+from .idempotency import IdempotencyStore, KeyReused, TooManyKeys
 from .ratelimit import RateLimiter
 
 PORTFOLIO_ORIGIN = "https://foxfordkz-cyber.github.io"
@@ -43,6 +43,7 @@ class Settings:
     breaker_cooldown_s: float = 10.0
     idempotency_ttl_s: float = 3600.0
     max_idempotency_keys: int = 10_000
+    max_idempotency_keys_per_client: int = 50
     max_streams: int = 20
     stream_ttl_s: float = 60.0
     stream_interval_s: float = 1.0
@@ -127,7 +128,9 @@ def create_app(
         clock=clock,
         limiter=RateLimiter(s.rate_capacity, s.rate_refill_per_s, s.max_rate_keys, clock),
         breaker=CircuitBreaker(s.breaker_failure_threshold, s.breaker_cooldown_s, clock),
-        payments=IdempotencyStore(s.idempotency_ttl_s, s.max_idempotency_keys, clock),
+        payments=IdempotencyStore(
+            s.idempotency_ttl_s, s.max_idempotency_keys, s.max_idempotency_keys_per_client, clock
+        ),
         db=open_catalog(),
     )
     app = FastAPI(title="Break My Backend")
@@ -187,7 +190,7 @@ def create_app(
         payment: Payment,
         idempotency_key: Annotated[str, Header(min_length=8, max_length=64)],
     ) -> JSONResponse:
-        key = f"{client_ip(request, s.trust_proxy)}:{idempotency_key}"
+        client = client_ip(request, s.trust_proxy)
         fingerprint = hashlib.sha256(payment.model_dump_json().encode()).hexdigest()
 
         async def charge() -> dict[str, Any]:
@@ -196,11 +199,16 @@ def create_app(
             return {"payment_id": uuid.uuid4().hex, **payment.model_dump()}
 
         try:
-            body, replayed = await chaos.payments.run(key, fingerprint, charge)
+            body, replayed = await chaos.payments.run(client, idempotency_key, fingerprint, charge)
         except KeyReused:
             return JSONResponse(
                 {"detail": "Idempotency-Key already used with a different payload"},
                 status_code=409,
+            )
+        except TooManyKeys:
+            return JSONResponse(
+                {"detail": "Too many open Idempotency-Keys; they expire after 1 h"},
+                status_code=429,
             )
         return JSONResponse(
             {**body, "replayed": replayed},

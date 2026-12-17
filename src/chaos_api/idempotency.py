@@ -1,7 +1,7 @@
 """Run a handler at most once per Idempotency-Key and replay its result afterwards."""
 
 import asyncio
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -9,6 +9,10 @@ from typing import Any
 
 class KeyReused(Exception):
     """The key was already used with a different payload."""
+
+
+class TooManyKeys(Exception):
+    """The client already holds its maximum number of live keys."""
 
 
 @dataclass(frozen=True)
@@ -25,13 +29,19 @@ class KeyLock:
 
 
 class IdempotencyStore:
-    def __init__(self, ttl_s: float, max_keys: int, clock: Callable[[], float]) -> None:
+    def __init__(
+        self, ttl_s: float, max_keys: int, max_keys_per_client: int, clock: Callable[[], float]
+    ) -> None:
         self._ttl_s = ttl_s
         self._max_keys = max_keys
+        self._max_keys_per_client = max_keys_per_client
         self._clock = clock
+        # Keys are (client, Idempotency-Key) tuples: no separator that an IPv6 address could fake.
         # Insertion order is time order, so the oldest entry is always first.
-        self._done: OrderedDict[str, Stored] = OrderedDict()
-        self._locks: dict[str, KeyLock] = {}
+        self._done: OrderedDict[tuple[str, str], Stored] = OrderedDict()
+        self._locks: dict[tuple[str, str], KeyLock] = {}
+        # Live keys per client, so one client can't fill the store and evict everyone else.
+        self._per_client: Counter[str] = Counter()
 
     def __len__(self) -> int:
         return len(self._done)
@@ -42,12 +52,23 @@ class IdempotencyStore:
             oldest = next(iter(self._done.values()))
             if now - oldest.at < self._ttl_s and len(self._done) <= self._max_keys:
                 return
-            self._done.popitem(last=False)
+            (client, _), _ = self._done.popitem(last=False)
+            self._release(client)
+
+    def _release(self, client: str) -> None:
+        self._per_client[client] -= 1
+        if self._per_client[client] == 0:
+            del self._per_client[client]
 
     async def run(
-        self, key: str, fingerprint: str, handler: Callable[[], Awaitable[dict[str, Any]]]
+        self,
+        client: str,
+        idempotency_key: str,
+        fingerprint: str,
+        handler: Callable[[], Awaitable[dict[str, Any]]],
     ) -> tuple[dict[str, Any], bool]:
-        """Return (body, replayed). Raise KeyReused on a payload mismatch."""
+        """Return (body, replayed). Raise KeyReused or TooManyKeys."""
+        key = (client, idempotency_key)
         key_lock = self._locks.setdefault(key, KeyLock())
         key_lock.users += 1
         try:
@@ -58,7 +79,15 @@ class IdempotencyStore:
                     if stored.fingerprint != fingerprint:
                         raise KeyReused(key)
                     return stored.body, True
-                body = await handler()  # if this raises, nothing is stored and a retry runs again
+                if self._per_client[client] >= self._max_keys_per_client:
+                    raise TooManyKeys(client)
+                # Count the key before awaiting, so parallel requests can't overshoot the cap.
+                self._per_client[client] += 1
+                try:
+                    body = await handler()
+                except BaseException:
+                    self._release(client)  # nothing is stored, so a retry runs again
+                    raise
                 self._done[key] = Stored(fingerprint, body, self._clock())
                 self._evict()
                 return body, False
