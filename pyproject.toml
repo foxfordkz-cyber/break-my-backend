@@ -1,24 +1,42 @@
 [project]
 name = "break-my-backend"
-version = "1.0.0"
-description = "A FastAPI service built to be attacked: rate limiting, circuit breaker, idempotency, injection hardening, SSE telemetry"
-requires-python = ">=3.11"
+version = "2.0.0"
+description = "A FastAPI service built to be attacked: rate limiting, circuit breaker, idempotency, safe SQL, bounded SSE"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
 dependencies = [
-    "fastapi>=0.115,<1",
-    "uvicorn[standard]>=0.30",
-    "pydantic>=2.7,<3",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
 ]
 
-[project.optional-dependencies]
-dev = ["pytest>=8", "httpx>=0.27", "anyio>=4"]
+[dependency-groups]
+dev = [
+    "httpx>=0.27",
+    "mypy>=1.13",
+    "pytest>=8",
+    "ruff>=0.8",
+]
 
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/chaos_api"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "RUF"]
+
+[tool.ruff.lint.isort]
+known-local-folder = ["conftest"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "tests"]
