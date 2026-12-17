@@ -114,3 +114,49 @@ async def test_cancelled_probe_does_not_wedge_half_open(
         return "ok"
 
     assert await breaker.call(ok) == "ok"  # the next probe is admitted, not refused
+
+
+async def test_clock_going_back_while_open_waits_at_most_one_cooldown(
+    client: httpx.AsyncClient, clock: FakeClock
+) -> None:
+    for _ in range(3):
+        await fail(client)
+    clock.advance(-1000)
+    r = await client.post("/chaos/upstream", json={"fail": False})
+    assert r.status_code == 503
+    assert r.headers["Retry-After"] == "10"  # not 1010
+    clock.advance(10)
+    assert (await client.post("/chaos/upstream", json={"fail": False})).status_code == 200
+
+
+async def test_clock_going_back_does_not_stretch_a_dead_probes_lease(
+    backend: str, make_breaker: Callable[..., Breaker], clock: FakeClock
+) -> None:
+    if backend == "memory":
+        pytest.skip("no lease in memory: the in-process probe flag clears when the call ends")
+    breaker = make_breaker(failure_threshold=1, cooldown_s=5)
+
+    async def broken() -> None:
+        raise RuntimeError
+
+    with pytest.raises(RuntimeError):
+        await breaker.call(broken)
+    clock.advance(5)
+    admitted = asyncio.Event()
+
+    async def hang() -> None:
+        admitted.set()
+        await asyncio.Event().wait()
+
+    dead = asyncio.create_task(breaker.call(hang))  # stands in for a worker that died mid-probe
+    await admitted.wait()
+    clock.advance(-1000)
+
+    async def ok() -> str:
+        return "ok"
+
+    with pytest.raises(CircuitOpen):
+        await breaker.call(ok)  # the lease still holds, but now for one cooldown at most
+    clock.advance(5)
+    assert await breaker.call(ok) == "ok"
+    dead.cancel()

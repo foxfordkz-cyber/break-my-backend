@@ -133,14 +133,26 @@ local now, cooldown = tonumber(ARGV[1]), tonumber(ARGV[2])
 local saved = redis.call('HMGET', KEYS[1], 'state', 'opened_at', 'probe_until')
 local state = saved[1] or 'closed'
 if state == 'open' then
-  local waited = now - tonumber(saved[2])
+  local opened_at = tonumber(saved[2])
+  if now < opened_at then
+    -- The clock went back: wait one cooldown from here, not until it catches up.
+    opened_at = now
+    redis.call('HSET', KEYS[1], 'opened_at', tostring(now))
+  end
+  local waited = now - opened_at
   if waited < cooldown then return {'open', math.ceil(cooldown - waited)} end
   move(KEYS[1], KEYS[2], state, 'half_open', now)
   state = 'half_open'
 end
 if state == 'half_open' then
   -- The probe holds a lease, so a worker that died mid-probe can't wedge HALF_OPEN.
-  if tonumber(saved[3] or 0) > now then return {'open', 1} end
+  local lease = tonumber(saved[3] or 0)
+  if lease > now + cooldown then
+    -- The clock went back: a lease never runs longer than one cooldown from here.
+    lease = now + cooldown
+    redis.call('HSET', KEYS[1], 'probe_until', tostring(lease))
+  end
+  if lease > now then return {'open', 1} end
   redis.call('HSET', KEYS[1], 'probe_until', tostring(now + cooldown))
   return {'probe'}
 end

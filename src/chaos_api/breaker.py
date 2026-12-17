@@ -53,7 +53,10 @@ class CircuitBreaker:
         """Raise CircuitOpen if the call must not reach the upstream. Return True for a probe."""
         async with self._lock:
             if self.state is State.OPEN:
-                waited = self._clock() - self.opened_at
+                now = self._clock()
+                if now < self.opened_at:
+                    self.opened_at = now  # the clock went back: wait one cooldown from here
+                waited = now - self.opened_at
                 if waited < self.cooldown_s:
                     raise CircuitOpen(math.ceil(self.cooldown_s - waited))
                 self._move(State.HALF_OPEN)
