@@ -118,6 +118,12 @@ slow upstream, duplicate requests, clock skew), what the service does, and the t
 proves it. The simulated upstream is cancelled after `upstream_timeout_s` (2 s by default);
 a timeout returns `504` and counts as a breaker failure, like a `502`.
 
+## Design decisions
+
+[docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md) has one section per endpoint: the
+decision, the alternative rejected and why, what breaks at 10× load, and what would change
+for more than one region.
+
 ## Load test
 
 `loadtest/locustfile.py` (Locust is a dev dependency only) has three scenarios: ten
