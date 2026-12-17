@@ -1,0 +1,14 @@
+# Render Blueprint: New > Blueprint > pick this repo.
+services:
+  - type: web
+    name: break-my-backend
+    runtime: docker
+    plan: free            # sleeps after ~15 min idle; the portfolio shows a "waking up" state
+    region: frankfurt
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
+      - key: ALLOWED_ORIGINS
+        value: ""          # extra origins, comma-separated; the portfolio origin is always allowed
