@@ -43,7 +43,7 @@ class IdempotencyStore:
         # Live keys per client, so one client can't fill the store and evict everyone else.
         self._per_client: Counter[str] = Counter()
 
-    def __len__(self) -> int:
+    async def size(self) -> int:
         return len(self._done)
 
     def _evict(self) -> None:

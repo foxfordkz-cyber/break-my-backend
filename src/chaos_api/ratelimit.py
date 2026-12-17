@@ -29,10 +29,10 @@ class RateLimiter:
         self._clock = clock
         self._buckets: OrderedDict[str, Bucket] = OrderedDict()
 
-    def __len__(self) -> int:
+    async def size(self) -> int:
         return len(self._buckets)
 
-    def hit(self, key: str) -> Decision:
+    async def hit(self, key: str) -> Decision:
         now = self._clock()
         bucket = self._buckets.pop(key, None) or Bucket(self.capacity, now)
         self._buckets[key] = bucket  # re-insert at the end: most recently used

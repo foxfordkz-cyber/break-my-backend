@@ -90,7 +90,10 @@ class CircuitBreaker:
             # Also runs on cancellation, so a probe can never stay "in flight" forever.
             await self._record(ok, probe)
 
-    def snapshot(self) -> dict[str, Any]:
+    async def current_state(self) -> State:
+        return self.state
+
+    async def snapshot(self) -> dict[str, Any]:
         return {
             "state": self.state,
             "failures": self.failures,

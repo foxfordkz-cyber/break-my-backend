@@ -4,7 +4,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from chaos_api.ratelimit import RateLimiter
+from chaos_api.state import Limiter
 
 from conftest import FakeClock, client_for
 
@@ -47,18 +47,20 @@ async def test_forwarded_for_is_used_only_when_proxy_is_trusted(
         assert r.json()["client_ip"] == "9.9.9.9"  # the entry the proxy appended
 
 
-def test_refill_never_exceeds_capacity(clock: FakeClock) -> None:
-    limiter = RateLimiter(capacity=2, refill_per_s=1, max_keys=10, clock=clock)
-    limiter.hit("k")
+async def test_refill_never_exceeds_capacity(
+    make_limiter: Callable[..., Limiter], clock: FakeClock
+) -> None:
+    limiter = make_limiter(capacity=2, refill_per_s=1, max_keys=10)
+    await limiter.hit("k")
     clock.advance(1000)
-    assert limiter.hit("k").remaining == 1  # refilled to 2, spent 1
+    assert (await limiter.hit("k")).remaining == 1  # refilled to 2, spent 1
 
 
-def test_key_count_is_capped_lru(clock: FakeClock) -> None:
-    limiter = RateLimiter(capacity=1, refill_per_s=1, max_keys=2, clock=clock)
-    limiter.hit("a")
-    limiter.hit("b")
-    limiter.hit("a")  # "a" is now the most recent, so "b" goes first
-    limiter.hit("c")
-    assert len(limiter) == 2
-    assert not limiter.hit("a").allowed  # "a" survived with its empty bucket
+async def test_key_count_is_capped_lru(make_limiter: Callable[..., Limiter]) -> None:
+    limiter = make_limiter(capacity=1, refill_per_s=1, max_keys=2)
+    await limiter.hit("a")
+    await limiter.hit("b")
+    await limiter.hit("a")  # "a" is now the most recent, so "b" goes first
+    await limiter.hit("c")
+    assert await limiter.size() == 2
+    assert not (await limiter.hit("a")).allowed  # "a" survived with its empty bucket

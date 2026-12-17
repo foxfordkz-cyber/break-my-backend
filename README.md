@@ -64,6 +64,43 @@ uv run ruff check . && uv run mypy src tests && uv run pytest
 Tests use `httpx.AsyncClient` over `ASGITransport` and a fake clock, so time-based
 behaviour (refill, cooldown, TTL) is checked without sleeping.
 
+With `REDIS_URL` set, every test that touches state runs twice, once per backend; without
+it the Redis half is skipped. CI runs both against a Redis service container.
+
+```bash
+docker run -d -p 6379:6379 redis:7-alpine
+REDIS_URL=redis://localhost:6379/0 uv run pytest
+```
+
+## State backends
+
+`STATE_BACKEND` picks where the token buckets, idempotency keys and breaker live.
+
+| | `memory` (default) | `redis` |
+| --- | --- | --- |
+| Token bucket | dict + LRU | one Lua script per hit: refill, take, LRU cap, atomically |
+| Idempotency | dict + `asyncio.Lock` per key | Lua: `SET NX` claims the key, a per-client sorted set enforces the 50-key cap, others poll until the result is stored |
+| Breaker | object + `asyncio.Lock` | a hash and a transition list, changed only inside Lua scripts |
+| Workers | exactly 1 | any number, on any number of hosts |
+
+Redis settings: `REDIS_URL` (default `redis://localhost:6379/0`) and `REDIS_PREFIX`
+(default `bmb:`; instances that share a prefix share state).
+
+**Why the memory backend needs one worker.** `uvicorn --workers 2` starts two processes,
+and each gets its own dicts and its own locks. Two copies of the same payment that land
+on different workers both find no record and both charge. `tests/test_workers.py` shows
+it: it starts two real workers, sends 40 keys × 8 identical requests, and with `memory`
+at least one key gets two `201`s; with `redis` every key gets exactly one `201` and seven
+replays. The rate limit has the same problem (each worker hands out its own 5 tokens), and
+so does the breaker (each worker counts its own failures).
+
+What stays per process even with Redis: the payment counter in the SSE stream, the SSE
+slot limit (20 per process), and the Prometheus metrics. With Redis the clock is wall-clock
+time (`time.time()`), because a monotonic clock means nothing in another process, so all
+instances must keep their clocks in sync with NTP. A pending payment claim is a 30 s lease:
+if a worker dies mid-charge, the key is free again after 30 s. Lua scripts build key names
+from the prefix, which needs a single Redis node, not Redis Cluster.
+
 ## Observability
 
 `GET /metrics` serves Prometheus text format from `prometheus-client`:
@@ -135,9 +172,9 @@ Check this once after deploying, then turn the check off:
 
 ## Limits and trade-offs
 
-- **One process, one worker.** All state is in memory. Two workers would each have their
-  own buckets and locks, and the idempotency guarantee would break. Scaling out means
-  moving this state to Redis or a database.
+- **One process, one worker with the default backend.** All state is in memory. Two
+  workers would each have their own buckets and locks, and the idempotency guarantee
+  would break (see "State backends"). `STATE_BACKEND=redis` removes that limit.
 - **Bounded memory.** Rate-limit buckets: at most 10,000 IPs (least recently used is
   dropped). Idempotency records: at most 10,000, each kept for 1 hour, and at most 50 per
   client IP. Breaker history: last 20 transitions. Streams: 20.
