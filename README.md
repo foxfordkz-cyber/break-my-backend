@@ -118,6 +118,12 @@ slow upstream, duplicate requests, clock skew), what the service does, and the t
 proves it. The simulated upstream is cancelled after `upstream_timeout_s` (2 s by default);
 a timeout returns `504` and counts as a breaker failure, like a `502`.
 
+## SLOs
+
+[docs/SLO.md](docs/SLO.md) proposes three SLOs (`/health` availability, `/chaos/pay`
+latency and errors) with the PromQL that computes them from `/metrics`. The targets are
+proposals: nothing scrapes the deployment yet, so none of them is measured.
+
 ## Load test
 
 `loadtest/locustfile.py` (Locust is a dev dependency only) has three scenarios: ten
