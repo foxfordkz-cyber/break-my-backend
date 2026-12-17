@@ -9,12 +9,15 @@ import sqlite3
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
 from fastapi import FastAPI, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
 from prometheus_client import CONTENT_TYPE_PLAIN_0_0_4, generate_latest
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -23,6 +26,7 @@ from .idempotency import IdempotencyStore, KeyReused, TooManyKeys
 from .observability import Metrics, Observe
 from .ratelimit import RateLimiter
 from .security import Guard
+from .tracing import TraceRequests, make_tracer_provider
 
 PORTFOLIO_ORIGIN = "https://foxfordkz-cyber.github.io"
 LOCALHOST_ORIGIN = r"http://localhost(:\d+)?"  # Starlette full-matches this regex
@@ -58,6 +62,8 @@ class Settings:
     debug_client_ip: bool = field(default_factory=lambda: os.getenv("DEBUG_CLIENT_IP") == "1")
     # The largest real body is under 200 bytes; anything far bigger is an attack or a bug.
     max_body_bytes: int = 8192
+    # none (default), console or otlp; see tracing.py.
+    traces_exporter: str = field(default_factory=lambda: os.getenv("OTEL_TRACES_EXPORTER", "none"))
 
 
 class UpstreamFailed(Exception):
@@ -124,15 +130,22 @@ def client_ip(request: Request, trust_proxy: bool) -> str:
     return request.client.host if request.client else "unknown"
 
 
-async def simulated_upstream(fail: bool) -> None:
-    if fail:
-        raise UpstreamFailed
+async def simulated_upstream(fail: bool, tracer: trace.Tracer) -> None:
+    # The span records UpstreamFailed and marks itself as an error when it is raised.
+    with tracer.start_as_current_span("upstream.call", kind=trace.SpanKind.CLIENT) as span:
+        span.set_attribute("upstream.fail", fail)
+        if fail:
+            raise UpstreamFailed
 
 
 def create_app(
-    settings: Settings | None = None, clock: Callable[[], float] = time.monotonic
+    settings: Settings | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    tracer_provider: trace.TracerProvider | None = None,
 ) -> FastAPI:
     s = settings or Settings()
+    provider = tracer_provider or make_tracer_provider(s.traces_exporter)
+    tracer = provider.get_tracer("chaos_api")
     chaos = Chaos(
         settings=s,
         clock=clock,
@@ -143,7 +156,14 @@ def create_app(
         ),
         db=open_catalog(),
     )
-    app = FastAPI(title="Break My Backend")
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        if isinstance(provider, TracerProvider):
+            provider.shutdown()  # sends the spans still waiting in the batch
+
+    app = FastAPI(title="Break My Backend", lifespan=lifespan)
     app.state.chaos = chaos
     # Innermost, so CORS headers still reach a browser that gets a 413 or 415.
     app.add_middleware(Guard, max_body_bytes=s.max_body_bytes, json_paths=JSON_PATHS)
@@ -160,6 +180,7 @@ def create_app(
             "X-Request-ID",
         ],
     )
+    app.add_middleware(TraceRequests, tracer=tracer)
     app.add_middleware(Observe, metrics=chaos.metrics)  # added last, so it wraps CORS too
 
     # Every handler is `async def` on purpose: they run on the event loop thread, so the
@@ -193,6 +214,7 @@ def create_app(
     async def rate_limit(request: Request) -> JSONResponse:
         ip = client_ip(request, s.trust_proxy)
         decision = chaos.limiter.hit(ip)
+        trace.get_current_span().set_attribute("chaos.rate_limit.allowed", decision.allowed)
         headers = {"X-RateLimit-Remaining": str(decision.remaining)}
         if not decision.allowed:
             chaos.metrics.rate_limit_rejections.inc()
@@ -208,7 +230,9 @@ def create_app(
         try:
             # A call that outlives the timeout is cancelled and counts as a breaker failure.
             await chaos.breaker.call(
-                lambda: asyncio.wait_for(simulated_upstream(body.fail), s.upstream_timeout_s)
+                lambda: asyncio.wait_for(
+                    simulated_upstream(body.fail, tracer), s.upstream_timeout_s
+                )
             )
         except CircuitOpen as exc:
             return JSONResponse(
@@ -229,6 +253,8 @@ def create_app(
                 {"detail": "Upstream timed out", "breaker": chaos.breaker.snapshot()},
                 status_code=504,
             )
+        finally:
+            trace.get_current_span().set_attribute("chaos.breaker.state", chaos.breaker.state)
         return JSONResponse({"upstream": "ok", "breaker": chaos.breaker.snapshot()})
 
     @app.post("/chaos/pay", status_code=201)
@@ -241,9 +267,11 @@ def create_app(
         fingerprint = hashlib.sha256(payment.model_dump_json().encode()).hexdigest()
 
         async def charge() -> dict[str, Any]:
-            await asyncio.sleep(0)  # a real charge awaits a payment provider here
-            chaos.payments_executed += 1
-            return {"payment_id": uuid.uuid4().hex, **payment.model_dump()}
+            # One span per real charge: a replay answers from the store and has none.
+            with tracer.start_as_current_span("payment.charge", kind=trace.SpanKind.CLIENT):
+                await asyncio.sleep(0)  # a real charge awaits a payment provider here
+                chaos.payments_executed += 1
+                return {"payment_id": uuid.uuid4().hex, **payment.model_dump()}
 
         try:
             body, replayed = await chaos.payments.run(client, idempotency_key, fingerprint, charge)
@@ -260,6 +288,7 @@ def create_app(
             )
         if replayed:
             chaos.metrics.idempotency_replays.inc()
+        trace.get_current_span().set_attribute("chaos.idempotency.replayed", replayed)
         return JSONResponse(
             {**body, "replayed": replayed},
             status_code=200 if replayed else 201,
