@@ -111,6 +111,13 @@ A valid incoming `X-Request-ID` (1–64 letters, digits, `.`, `_` or `-`) is kep
 else is replaced with a new id. Either way it comes back in the `X-Request-ID` response
 header. The Dockerfile runs uvicorn with `--no-access-log`, so this is the only access line.
 
+## Fault-injection matrix
+
+[docs/FAULTS.md](docs/FAULTS.md) lists each injected fault (upstream timeouts and errors,
+slow upstream, duplicate requests, clock skew), what the service does, and the test that
+proves it. The simulated upstream is cancelled after `upstream_timeout_s` (2 s by default);
+a timeout returns `504` and counts as a breaker failure, like a `502`.
+
 ## Load test
 
 `loadtest/locustfile.py` (Locust is a dev dependency only) has three scenarios: ten

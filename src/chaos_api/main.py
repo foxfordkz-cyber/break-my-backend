@@ -51,6 +51,7 @@ class Settings:
     max_streams: int = 20
     stream_ttl_s: float = 60.0
     stream_interval_s: float = 1.0
+    upstream_timeout_s: float = 2.0
     # Set TRUST_PROXY=1 only behind a proxy that appends the client IP to X-Forwarded-For.
     trust_proxy: bool = field(default_factory=lambda: os.getenv("TRUST_PROXY") == "1")
     # DEBUG_CLIENT_IP=1 adds GET /debug/client-ip for checking the proxy once after a deploy.
@@ -205,7 +206,10 @@ def create_app(
     @app.post("/chaos/upstream")
     async def upstream(body: UpstreamRequest) -> JSONResponse:
         try:
-            await chaos.breaker.call(lambda: simulated_upstream(body.fail))
+            # A call that outlives the timeout is cancelled and counts as a breaker failure.
+            await chaos.breaker.call(
+                lambda: asyncio.wait_for(simulated_upstream(body.fail), s.upstream_timeout_s)
+            )
         except CircuitOpen as exc:
             return JSONResponse(
                 {
@@ -219,6 +223,11 @@ def create_app(
             return JSONResponse(
                 {"detail": "Upstream failed", "breaker": chaos.breaker.snapshot()},
                 status_code=502,
+            )
+        except TimeoutError:
+            return JSONResponse(
+                {"detail": "Upstream timed out", "breaker": chaos.breaker.snapshot()},
+                status_code=504,
             )
         return JSONResponse({"upstream": "ok", "breaker": chaos.breaker.snapshot()})
 
