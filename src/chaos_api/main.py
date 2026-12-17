@@ -22,9 +22,11 @@ from .breaker import CircuitBreaker, CircuitOpen
 from .idempotency import IdempotencyStore, KeyReused, TooManyKeys
 from .observability import Metrics, Observe
 from .ratelimit import RateLimiter
+from .security import Guard
 
 PORTFOLIO_ORIGIN = "https://foxfordkz-cyber.github.io"
 LOCALHOST_ORIGIN = r"http://localhost(:\d+)?"  # Starlette full-matches this regex
+JSON_PATHS = frozenset({"/chaos/upstream", "/chaos/pay", "/chaos/query"})  # take a JSON body
 
 PRODUCTS = [
     ("USB-C cable", 1990),
@@ -53,6 +55,8 @@ class Settings:
     trust_proxy: bool = field(default_factory=lambda: os.getenv("TRUST_PROXY") == "1")
     # DEBUG_CLIENT_IP=1 adds GET /debug/client-ip for checking the proxy once after a deploy.
     debug_client_ip: bool = field(default_factory=lambda: os.getenv("DEBUG_CLIENT_IP") == "1")
+    # The largest real body is under 200 bytes; anything far bigger is an attack or a bug.
+    max_body_bytes: int = 8192
 
 
 class UpstreamFailed(Exception):
@@ -140,6 +144,8 @@ def create_app(
     )
     app = FastAPI(title="Break My Backend")
     app.state.chaos = chaos
+    # Innermost, so CORS headers still reach a browser that gets a 413 or 415.
+    app.add_middleware(Guard, max_body_bytes=s.max_body_bytes, json_paths=JSON_PATHS)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[PORTFOLIO_ORIGIN],
