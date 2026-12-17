@@ -9,6 +9,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
@@ -17,12 +18,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_PLAIN_0_0_4, generate_latest
 from pydantic import BaseModel, ConfigDict, Field
+from redis.asyncio import BlockingConnectionPool, Redis
 
 from .breaker import CircuitBreaker, CircuitOpen
 from .idempotency import IdempotencyStore, KeyReused, TooManyKeys
 from .observability import Metrics, Observe
 from .ratelimit import RateLimiter
+from .redis_state import RedisCircuitBreaker, RedisIdempotencyStore, RedisRateLimiter
 from .security import Guard
+from .state import Breaker, Limiter, Store
 
 PORTFOLIO_ORIGIN = "https://foxfordkz-cyber.github.io"
 LOCALHOST_ORIGIN = r"http://localhost(:\d+)?"  # Starlette full-matches this regex
@@ -58,6 +62,13 @@ class Settings:
     debug_client_ip: bool = field(default_factory=lambda: os.getenv("DEBUG_CLIENT_IP") == "1")
     # The largest real body is under 200 bytes; anything far bigger is an attack or a bug.
     max_body_bytes: int = 8192
+    # memory (default): one process, one worker. redis: state shared by every worker.
+    state_backend: str = field(default_factory=lambda: os.getenv("STATE_BACKEND", "memory"))
+    redis_url: str = field(
+        default_factory=lambda: os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    )
+    # Every instance that should share state uses the same prefix; tests use a fresh one each.
+    redis_prefix: str = field(default_factory=lambda: os.getenv("REDIS_PREFIX", "bmb:"))
 
 
 class UpstreamFailed(Exception):
@@ -85,24 +96,25 @@ class ProductQuery(BaseModel):
 
 @dataclass
 class Chaos:
-    """All in-memory state of one app instance. Single process, single worker on purpose."""
+    """State of one app instance. Buckets, keys and the breaker live in memory or in Redis;
+    the payment counter, SSE slots and metrics are always per process."""
 
     settings: Settings
     clock: Callable[[], float]
-    limiter: RateLimiter
-    breaker: CircuitBreaker
-    payments: IdempotencyStore
+    limiter: Limiter
+    breaker: Breaker
+    payments: Store
     db: sqlite3.Connection
     metrics: Metrics = field(default_factory=Metrics)
     payments_executed: int = 0
     streams: dict[str, float] = field(default_factory=dict)  # stream id -> deadline
 
-    def snapshot(self) -> dict[str, Any]:
+    async def snapshot(self) -> dict[str, Any]:
         return {
-            "rate_limit_keys": len(self.limiter),
-            "idempotency_keys": len(self.payments),
+            "rate_limit_keys": await self.limiter.size(),
+            "idempotency_keys": await self.payments.size(),
             "payments_executed": self.payments_executed,
-            "breaker_state": self.breaker.state,
+            "breaker_state": await self.breaker.current_state(),
             "open_streams": len(self.streams),
         }
 
@@ -129,22 +141,66 @@ async def simulated_upstream(fail: bool) -> None:
         raise UpstreamFailed
 
 
-def create_app(
-    settings: Settings | None = None, clock: Callable[[], float] = time.monotonic
-) -> FastAPI:
-    s = settings or Settings()
-    chaos = Chaos(
-        settings=s,
-        clock=clock,
-        limiter=RateLimiter(s.rate_capacity, s.rate_refill_per_s, s.max_rate_keys, clock),
-        breaker=CircuitBreaker(s.breaker_failure_threshold, s.breaker_cooldown_s, clock),
-        payments=IdempotencyStore(
+def memory_state(s: Settings, clock: Callable[[], float]) -> tuple[Limiter, Breaker, Store]:
+    return (
+        RateLimiter(s.rate_capacity, s.rate_refill_per_s, s.max_rate_keys, clock),
+        CircuitBreaker(s.breaker_failure_threshold, s.breaker_cooldown_s, clock),
+        IdempotencyStore(
             s.idempotency_ttl_s, s.max_idempotency_keys, s.max_idempotency_keys_per_client, clock
         ),
-        db=open_catalog(),
     )
-    app = FastAPI(title="Break My Backend")
+
+
+def redis_state(
+    s: Settings, clock: Callable[[], float], redis: Redis
+) -> tuple[Limiter, Breaker, Store]:
+    p = s.redis_prefix
+    return (
+        RedisRateLimiter(redis, p, s.rate_capacity, s.rate_refill_per_s, s.max_rate_keys, clock),
+        RedisCircuitBreaker(redis, p, s.breaker_failure_threshold, s.breaker_cooldown_s, clock),
+        RedisIdempotencyStore(
+            redis,
+            p,
+            s.idempotency_ttl_s,
+            s.max_idempotency_keys,
+            s.max_idempotency_keys_per_client,
+            clock,
+        ),
+    )
+
+
+def create_app(
+    settings: Settings | None = None, clock: Callable[[], float] | None = None
+) -> FastAPI:
+    s = settings or Settings()
+    redis: Redis | None = None
+    if s.state_backend == "memory":
+        # monotonic can't jump with the wall clock, but it only means something in one process.
+        clock = clock or time.monotonic
+        limiter, breaker, payments = memory_state(s, clock)
+    elif s.state_backend == "redis":
+        # Times are shared between processes and hosts, so they must be wall-clock time.
+        clock = clock or time.time
+        # A full pool waits for a free connection instead of failing the request;
+        # redis-py's default pool raises once 100 connections are in use.
+        pool = BlockingConnectionPool.from_url(
+            s.redis_url, max_connections=50, timeout=5, decode_responses=True
+        )
+        redis = Redis(connection_pool=pool)
+        limiter, breaker, payments = redis_state(s, clock, redis)
+    else:
+        raise ValueError(f"STATE_BACKEND must be memory or redis, not {s.state_backend!r}")
+    chaos = Chaos(s, clock, limiter, breaker, payments, open_catalog())
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        if redis is not None:
+            await redis.aclose()
+
+    app = FastAPI(title="Break My Backend", lifespan=lifespan)
     app.state.chaos = chaos
+    app.state.redis = redis
     # Innermost, so CORS headers still reach a browser that gets a 413 or 415.
     app.add_middleware(Guard, max_body_bytes=s.max_body_bytes, json_paths=JSON_PATHS)
     app.add_middleware(
@@ -172,7 +228,7 @@ def create_app(
     @app.get("/metrics")
     async def metrics() -> Response:
         # Gauges that mirror current state are read at scrape time instead of on every change.
-        chaos.metrics.breaker_state.state(chaos.breaker.state)
+        chaos.metrics.breaker_state.state(await chaos.breaker.current_state())
         chaos.metrics.active_streams.set(len(chaos.streams))
         return Response(
             generate_latest(chaos.metrics.registry), media_type=CONTENT_TYPE_PLAIN_0_0_4
@@ -192,7 +248,7 @@ def create_app(
     @app.post("/chaos/rate-limit")
     async def rate_limit(request: Request) -> JSONResponse:
         ip = client_ip(request, s.trust_proxy)
-        decision = chaos.limiter.hit(ip)
+        decision = await chaos.limiter.hit(ip)
         headers = {"X-RateLimit-Remaining": str(decision.remaining)}
         if not decision.allowed:
             chaos.metrics.rate_limit_rejections.inc()
@@ -214,22 +270,22 @@ def create_app(
             return JSONResponse(
                 {
                     "detail": "Circuit open, upstream not called",
-                    "breaker": chaos.breaker.snapshot(),
+                    "breaker": await chaos.breaker.snapshot(),
                 },
                 status_code=503,
                 headers={"Retry-After": str(exc.retry_after_s)},
             )
         except UpstreamFailed:
             return JSONResponse(
-                {"detail": "Upstream failed", "breaker": chaos.breaker.snapshot()},
+                {"detail": "Upstream failed", "breaker": await chaos.breaker.snapshot()},
                 status_code=502,
             )
         except TimeoutError:
             return JSONResponse(
-                {"detail": "Upstream timed out", "breaker": chaos.breaker.snapshot()},
+                {"detail": "Upstream timed out", "breaker": await chaos.breaker.snapshot()},
                 status_code=504,
             )
-        return JSONResponse({"upstream": "ok", "breaker": chaos.breaker.snapshot()})
+        return JSONResponse({"upstream": "ok", "breaker": await chaos.breaker.snapshot()})
 
     @app.post("/chaos/pay", status_code=201)
     async def pay(
@@ -306,7 +362,7 @@ def create_app(
         async def events() -> AsyncIterator[str]:
             try:
                 while chaos.clock() < deadline:
-                    yield f"event: metrics\ndata: {json.dumps(chaos.snapshot())}\n\n"
+                    yield f"event: metrics\ndata: {json.dumps(await chaos.snapshot())}\n\n"
                     await asyncio.sleep(s.stream_interval_s)
                 yield 'event: bye\ndata: {"reason": "ttl"}\n\n'
             finally:
