@@ -12,6 +12,8 @@ headers, state that lives in the process.
 | `POST /chaos/query` | Pydantic v2 validation plus a parameterized query on in-memory SQLite. Wrong shape is `422`, contradictory input (`min_price > max_price`) is `400`, and injection strings come back as plain data with zero rows. The response shows the constant SQL and the bound parameters. |
 | `GET /chaos/metrics/stream` | Server-Sent Events of the service's own state. At most 20 streams at once (the 21st gets `503` + `Retry-After`) and each stream closes after 60 s, so idle tabs can't pin a small instance forever. |
 | `GET /health` | Liveness check for the platform. |
+| `GET /metrics` | Prometheus metrics, see "Observability". |
+| `GET /debug/client-ip` | Off unless `DEBUG_CLIENT_IP=1`. Shows how the client IP is picked, see "Client IP on Render". |
 
 CORS allows only `https://foxfordkz-cyber.github.io` and `http://localhost` on any port.
 
@@ -57,8 +59,46 @@ uv run uvicorn chaos_api.main:app --reload
 uv run ruff check . && uv run mypy src tests && uv run pytest
 ```
 
+`loadtest/` is linted by ruff but not type-checked: gevent ships no type hints.
+
 Tests use `httpx.AsyncClient` over `ASGITransport` and a fake clock, so time-based
 behaviour (refill, cooldown, TTL) is checked without sleeping.
+
+## Observability
+
+`GET /metrics` serves Prometheus text format from `prometheus-client`:
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `http_request_duration_seconds` | histogram; `_count` is the request count | `route`, `status` |
+| `chaos_breaker_state` | enum: one series per state, the current one is `1` | `chaos_breaker_state` (`closed`, `open`, `half_open`) |
+| `chaos_idempotency_replays_total` | counter | none |
+| `chaos_idempotency_conflicts_total` | counter | none |
+| `chaos_active_streams` | gauge | none |
+| `chaos_rate_limit_rejections_total` | counter | none |
+
+`route` is the route template (`/chaos/pay`), or `unmatched` for unknown paths, never the
+raw path. No label carries a client IP or an `Idempotency-Key`, so a visitor can't create
+new time series. For the stream route the latency is how long the stream stayed open.
+`/metrics` is public: it holds counts only, nothing about a single visitor.
+
+Every request writes one JSON line to stdout through the standard `logging` module:
+
+```json
+{"request_id": "3f6c192b72d543f8980fb752f19707e6", "method": "POST", "path": "/chaos/rate-limit", "route": "/chaos/rate-limit", "status": 429, "latency_ms": 0.11}
+```
+
+A valid incoming `X-Request-ID` (1–64 letters, digits, `.`, `_` or `-`) is kept; anything
+else is replaced with a new id. Either way it comes back in the `X-Request-ID` response
+header. The Dockerfile runs uvicorn with `--no-access-log`, so this is the only access line.
+
+## Load test
+
+`loadtest/locustfile.py` (Locust is a dev dependency only) has three scenarios: ten
+identical payments at once per key, rate-limit bursts, and a flapping breaker. Measured
+results, the exact commands and the machine are in [docs/LOADTEST.md](docs/LOADTEST.md).
+In that run 12,344 keys were each sent ten times at once and the server charged exactly
+12,344 times: 0 duplicate charges.
 
 ## Deploy
 
@@ -68,6 +108,30 @@ should treat a slow first response as "waking up", not as an error.
 
 Set `TRUST_PROXY=1` only behind a proxy that appends the client address to
 `X-Forwarded-For`. `render.yaml` sets it, but see "Client IP on Render" below.
+
+### Client IP on Render
+
+Check this once after deploying, then turn the check off:
+
+1. In the Render dashboard, add the environment variable `DEBUG_CLIENT_IP=1` to the
+   service and let it redeploy.
+2. From your own machine, call it once plainly and once with a forged header:
+
+   ```bash
+   API=https://your-service.onrender.com
+   curl -s $API/debug/client-ip
+   curl -s -H 'X-Forwarded-For: 1.2.3.4' $API/debug/client-ip
+   ```
+
+   The answer has `x_forwarded_for` (the raw header the app received), `peer` (the TCP
+   address, which is Render's proxy), `client_ip` (what the rate limiter and idempotency
+   store would use) and `trust_proxy`.
+3. Both calls must show your own public address as `client_ip`. In the second call
+   `x_forwarded_for` should read `1.2.3.4, <your address>`. If `client_ip` is `1.2.3.4`,
+   the last entry can be forged on Render and `client_ip()` must change before the limits
+   below can be trusted.
+4. Remove `DEBUG_CLIENT_IP`, let it redeploy, and check that `/debug/client-ip` is `404`.
+   Then update the "Client IP on Render" item under "Limits" with what you saw.
 
 ## Limits and trade-offs
 
@@ -82,8 +146,8 @@ Set `TRUST_PROXY=1` only behind a proxy that appends the client address to
   50 live keys. Many people behind one NAT share those 50 keys.
 - **Client IP on Render (not verified yet).** `client_ip()` takes the last
   `X-Forwarded-For` entry. That is right only if Render's edge appends the real client
-  address last, which has not been checked on a real deploy. Check it after deploying:
-  `client_ip` in a `/chaos/rate-limit` response must be your own address. If the mapping
+  address last, which has not been checked on a real deploy. Check it with
+  `/debug/client-ip` as described under "Deploy". If the mapping
   is wrong, visitors share rate-limit buckets and idempotency scopes, so a visitor who
   reuses someone else's `Idempotency-Key` (for example the `demo-key-1` from this README)
   would get that person's stored payment back.

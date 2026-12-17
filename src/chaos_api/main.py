@@ -14,11 +14,13 @@ from typing import Annotated, Any
 
 from fastapi import FastAPI, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from prometheus_client import CONTENT_TYPE_PLAIN_0_0_4, generate_latest
 from pydantic import BaseModel, ConfigDict, Field
 
 from .breaker import CircuitBreaker, CircuitOpen
 from .idempotency import IdempotencyStore, KeyReused, TooManyKeys
+from .observability import Metrics, Observe
 from .ratelimit import RateLimiter
 
 PORTFOLIO_ORIGIN = "https://foxfordkz-cyber.github.io"
@@ -49,6 +51,8 @@ class Settings:
     stream_interval_s: float = 1.0
     # Set TRUST_PROXY=1 only behind a proxy that appends the client IP to X-Forwarded-For.
     trust_proxy: bool = field(default_factory=lambda: os.getenv("TRUST_PROXY") == "1")
+    # DEBUG_CLIENT_IP=1 adds GET /debug/client-ip for checking the proxy once after a deploy.
+    debug_client_ip: bool = field(default_factory=lambda: os.getenv("DEBUG_CLIENT_IP") == "1")
 
 
 class UpstreamFailed(Exception):
@@ -84,6 +88,7 @@ class Chaos:
     breaker: CircuitBreaker
     payments: IdempotencyStore
     db: sqlite3.Connection
+    metrics: Metrics = field(default_factory=Metrics)
     payments_executed: int = 0
     streams: dict[str, float] = field(default_factory=dict)  # stream id -> deadline
 
@@ -140,9 +145,15 @@ def create_app(
         allow_origins=[PORTFOLIO_ORIGIN],
         allow_origin_regex=LOCALHOST_ORIGIN,
         allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type", "Idempotency-Key"],
-        expose_headers=["X-RateLimit-Remaining", "Retry-After", "Idempotent-Replayed"],
+        allow_headers=["Content-Type", "Idempotency-Key", "X-Request-ID"],
+        expose_headers=[
+            "X-RateLimit-Remaining",
+            "Retry-After",
+            "Idempotent-Replayed",
+            "X-Request-ID",
+        ],
     )
+    app.add_middleware(Observe, metrics=chaos.metrics)  # added last, so it wraps CORS too
 
     # Every handler is `async def` on purpose: they run on the event loop thread, so the
     # plain dicts in `chaos` are never touched by two threads at once.
@@ -151,12 +162,33 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/metrics")
+    async def metrics() -> Response:
+        # Gauges that mirror current state are read at scrape time instead of on every change.
+        chaos.metrics.breaker_state.state(chaos.breaker.state)
+        chaos.metrics.active_streams.set(len(chaos.streams))
+        return Response(
+            generate_latest(chaos.metrics.registry), media_type=CONTENT_TYPE_PLAIN_0_0_4
+        )
+
+    if s.debug_client_ip:
+
+        @app.get("/debug/client-ip")
+        async def debug_client_ip(request: Request) -> dict[str, str | bool | None]:
+            return {
+                "x_forwarded_for": request.headers.get("x-forwarded-for"),
+                "peer": request.client.host if request.client else None,
+                "client_ip": client_ip(request, s.trust_proxy),
+                "trust_proxy": s.trust_proxy,
+            }
+
     @app.post("/chaos/rate-limit")
     async def rate_limit(request: Request) -> JSONResponse:
         ip = client_ip(request, s.trust_proxy)
         decision = chaos.limiter.hit(ip)
         headers = {"X-RateLimit-Remaining": str(decision.remaining)}
         if not decision.allowed:
+            chaos.metrics.rate_limit_rejections.inc()
             headers["Retry-After"] = str(decision.retry_after_s)
             return JSONResponse({"detail": "Too many requests"}, status_code=429, headers=headers)
         return JSONResponse(
@@ -201,6 +233,7 @@ def create_app(
         try:
             body, replayed = await chaos.payments.run(client, idempotency_key, fingerprint, charge)
         except KeyReused:
+            chaos.metrics.idempotency_conflicts.inc()
             return JSONResponse(
                 {"detail": "Idempotency-Key already used with a different payload"},
                 status_code=409,
@@ -210,6 +243,8 @@ def create_app(
                 {"detail": "Too many open Idempotency-Keys; they expire after 1 h"},
                 status_code=429,
             )
+        if replayed:
+            chaos.metrics.idempotency_replays.inc()
         return JSONResponse(
             {**body, "replayed": replayed},
             status_code=200 if replayed else 201,
