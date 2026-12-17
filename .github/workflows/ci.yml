@@ -25,7 +25,7 @@ jobs:
       - run: uv sync --locked --python 3.12
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run mypy src tests
+      - run: uv run mypy src tests scripts
       - run: uv run pytest -q -rs
 
   docker:

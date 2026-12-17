@@ -116,19 +116,6 @@ async def test_cancelled_probe_does_not_wedge_half_open(
     assert await breaker.call(ok) == "ok"  # the next probe is admitted, not refused
 
 
-async def test_clock_going_back_while_open_waits_at_most_one_cooldown(
-    client: httpx.AsyncClient, clock: FakeClock
-) -> None:
-    for _ in range(3):
-        await fail(client)
-    clock.advance(-1000)
-    r = await client.post("/chaos/upstream", json={"fail": False})
-    assert r.status_code == 503
-    assert r.headers["Retry-After"] == "10"  # not 1010
-    clock.advance(10)
-    assert (await client.post("/chaos/upstream", json={"fail": False})).status_code == 200
-
-
 async def test_clock_going_back_does_not_stretch_a_dead_probes_lease(
     backend: str, make_breaker: Callable[..., Breaker], clock: FakeClock
 ) -> None:

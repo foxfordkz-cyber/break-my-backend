@@ -1,0 +1,94 @@
+from collections.abc import AsyncIterator
+
+import httpx
+import pytest
+
+from conftest import FakeClock
+
+pytestmark = pytest.mark.anyio
+
+JSON = {"Content-Type": "application/json"}
+PAY = {"Idempotency-Key": "sec-key-01", **JSON}
+
+
+async def test_security_headers_on_every_response(client: httpx.AsyncClient) -> None:
+    for r in (
+        await client.get("/health"),
+        await client.post("/chaos/rate-limit"),
+        await client.get("/nope"),
+    ):
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert r.headers["x-frame-options"] == "DENY"
+        assert r.headers["referrer-policy"] == "no-referrer"
+        assert r.headers["strict-transport-security"] == "max-age=31536000"
+        assert r.headers["content-security-policy"] == "default-src 'none'; frame-ancestors 'none'"
+
+
+async def test_responses_are_not_cached_unless_the_route_says_so(
+    client: httpx.AsyncClient, clock: FakeClock
+) -> None:
+    r = await client.post("/chaos/pay", json={"amount": 10, "currency": "KZT"}, headers=PAY)
+    assert r.headers["cache-control"] == "no-store"
+    clock.step = 100  # the stream ends at its first clock check
+    r = await client.get("/chaos/metrics/stream")
+    assert r.headers["cache-control"] == "no-cache"  # the SSE route's own value
+
+
+async def test_docs_page_still_loads_its_scripts(client: httpx.AsyncClient) -> None:
+    r = await client.get("/docs")
+    assert r.status_code == 200
+    assert "content-security-policy" not in r.headers
+    assert r.headers["x-content-type-options"] == "nosniff"
+
+
+async def test_body_over_the_limit_is_413_by_content_length(client: httpx.AsyncClient) -> None:
+    r = await client.post("/chaos/query", content=b"x" * 8193, headers=JSON)
+    assert r.status_code == 413
+    assert r.json() == {"detail": "Request body is larger than 8192 bytes"}
+    assert r.headers["x-content-type-options"] == "nosniff"
+
+
+async def test_body_over_the_limit_is_413_without_content_length(
+    client: httpx.AsyncClient,
+) -> None:
+    async def chunks() -> AsyncIterator[bytes]:  # a stream is sent chunked, no Content-Length
+        for _ in range(9):
+            yield b"x" * 1024
+
+    r = await client.post("/chaos/query", content=chunks(), headers=JSON)
+    assert "content-length" not in r.request.headers
+    assert r.status_code == 413
+
+
+async def test_body_at_the_limit_is_still_parsed(client: httpx.AsyncClient) -> None:
+    body = b'{"name": "lamp"}'.ljust(8192)  # JSON allows trailing whitespace
+    r = await client.post("/chaos/query", content=body, headers=JSON)
+    assert r.status_code == 200
+
+
+@pytest.mark.parametrize("content_type", [None, "text/plain", "application/x-www-form-urlencoded"])
+async def test_json_routes_require_json_content_type(
+    client: httpx.AsyncClient, content_type: str | None
+) -> None:
+    headers = {"Content-Type": content_type} if content_type else {}
+    for path in ("/chaos/query", "/chaos/upstream", "/chaos/pay"):
+        r = await client.post(path, content=b'{"name": "lamp"}', headers=headers)
+        assert r.status_code == 415, path
+        assert r.json() == {"detail": "Content-Type must be application/json"}
+
+
+async def test_json_with_charset_is_accepted(client: httpx.AsyncClient) -> None:
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    r = await client.post("/chaos/query", content=b'{"name": "lamp"}', headers=headers)
+    assert r.status_code == 200
+
+
+async def test_rate_limit_still_takes_an_empty_post(client: httpx.AsyncClient) -> None:
+    assert (await client.post("/chaos/rate-limit")).status_code == 200
+
+
+async def test_rejections_keep_cors_headers(client: httpx.AsyncClient) -> None:
+    origin = {"Origin": "https://foxfordkz-cyber.github.io"}
+    r = await client.post("/chaos/query", content=b"{}", headers={**origin, "Content-Type": "x/y"})
+    assert r.status_code == 415
+    assert r.headers["access-control-allow-origin"] == origin["Origin"]

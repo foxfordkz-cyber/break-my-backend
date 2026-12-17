@@ -25,10 +25,12 @@ from .idempotency import IdempotencyStore, KeyReused, TooManyKeys
 from .observability import Metrics, Observe
 from .ratelimit import RateLimiter
 from .redis_state import RedisCircuitBreaker, RedisIdempotencyStore, RedisRateLimiter
+from .security import Guard
 from .state import Breaker, Limiter, Store
 
 PORTFOLIO_ORIGIN = "https://foxfordkz-cyber.github.io"
 LOCALHOST_ORIGIN = r"http://localhost(:\d+)?"  # Starlette full-matches this regex
+JSON_PATHS = frozenset({"/chaos/upstream", "/chaos/pay", "/chaos/query"})  # take a JSON body
 
 PRODUCTS = [
     ("USB-C cable", 1990),
@@ -53,10 +55,13 @@ class Settings:
     max_streams: int = 20
     stream_ttl_s: float = 60.0
     stream_interval_s: float = 1.0
+    upstream_timeout_s: float = 2.0
     # Set TRUST_PROXY=1 only behind a proxy that appends the client IP to X-Forwarded-For.
     trust_proxy: bool = field(default_factory=lambda: os.getenv("TRUST_PROXY") == "1")
     # DEBUG_CLIENT_IP=1 adds GET /debug/client-ip for checking the proxy once after a deploy.
     debug_client_ip: bool = field(default_factory=lambda: os.getenv("DEBUG_CLIENT_IP") == "1")
+    # The largest real body is under 200 bytes; anything far bigger is an attack or a bug.
+    max_body_bytes: int = 8192
     # memory (default): one process, one worker. redis: state shared by every worker.
     state_backend: str = field(default_factory=lambda: os.getenv("STATE_BACKEND", "memory"))
     redis_url: str = field(
@@ -196,6 +201,8 @@ def create_app(
     app = FastAPI(title="Break My Backend", lifespan=lifespan)
     app.state.chaos = chaos
     app.state.redis = redis
+    # Innermost, so CORS headers still reach a browser that gets a 413 or 415.
+    app.add_middleware(Guard, max_body_bytes=s.max_body_bytes, json_paths=JSON_PATHS)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[PORTFOLIO_ORIGIN],
@@ -255,7 +262,10 @@ def create_app(
     @app.post("/chaos/upstream")
     async def upstream(body: UpstreamRequest) -> JSONResponse:
         try:
-            await chaos.breaker.call(lambda: simulated_upstream(body.fail))
+            # A call that outlives the timeout is cancelled and counts as a breaker failure.
+            await chaos.breaker.call(
+                lambda: asyncio.wait_for(simulated_upstream(body.fail), s.upstream_timeout_s)
+            )
         except CircuitOpen as exc:
             return JSONResponse(
                 {
@@ -269,6 +279,11 @@ def create_app(
             return JSONResponse(
                 {"detail": "Upstream failed", "breaker": await chaos.breaker.snapshot()},
                 status_code=502,
+            )
+        except TimeoutError:
+            return JSONResponse(
+                {"detail": "Upstream timed out", "breaker": await chaos.breaker.snapshot()},
+                status_code=504,
             )
         return JSONResponse({"upstream": "ok", "breaker": await chaos.breaker.snapshot()})
 
