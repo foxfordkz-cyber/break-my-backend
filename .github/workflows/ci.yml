@@ -30,4 +30,6 @@ jobs:
           docker run -d --name bmb -p 8000:8000 break-my-backend
           for i in $(seq 1 30); do curl -fs http://127.0.0.1:8000/health && break; sleep 1; done
           curl -fs -X POST http://127.0.0.1:8000/chaos/rate-limit
+          curl -fs http://127.0.0.1:8000/metrics | grep chaos_rate_limit_rejections_total
+          test "$(docker exec bmb id -u)" = 10001  # still runs as the non-root user
           docker logs bmb
