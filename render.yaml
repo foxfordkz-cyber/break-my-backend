@@ -3,12 +3,9 @@ services:
   - type: web
     name: break-my-backend
     runtime: docker
-    plan: free            # sleeps after ~15 min idle; the portfolio shows a "waking up" state
-    region: frankfurt
-    healthCheckPath: /healthz
+    plan: free            # sleeps when idle; the next request waits for a cold start
+    healthCheckPath: /health
     autoDeploy: true
     envVars:
-      - key: TRUSTED_PROXY_HOPS
+      - key: TRUST_PROXY  # Render's proxy sets X-Forwarded-For; read the client IP from it
         value: "1"
-      - key: ALLOWED_ORIGINS
-        value: ""          # extra origins, comma-separated; the portfolio origin is always allowed
