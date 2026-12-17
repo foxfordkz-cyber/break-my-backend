@@ -1,174 +1,101 @@
-"""Circuit breaker state machine and the flaky upstream it protects."""
-
-from __future__ import annotations
+"""Three-state circuit breaker: CLOSED -> OPEN -> HALF_OPEN -> CLOSED (or back to OPEN)."""
 
 import asyncio
-import enum
 import math
-import random
-from dataclasses import dataclass, field
-from typing import Awaitable, Callable, TypeVar
-
-from .clock import Clock
-from .lru import BoundedStore
-
-T = TypeVar("T")
+from collections import deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
 
 
-class State(str, enum.Enum):
+class State(StrEnum):
     CLOSED = "closed"
     OPEN = "open"
     HALF_OPEN = "half_open"
 
 
-class CircuitOpenError(Exception):
-    def __init__(self, state: State, retry_after_s: int) -> None:
-        super().__init__(f"circuit {state.value}")
-        self.state = state
+class CircuitOpen(Exception):
+    def __init__(self, retry_after_s: int) -> None:
+        super().__init__("circuit open")
         self.retry_after_s = retry_after_s
 
 
-class UpstreamError(Exception):
-    """The upstream answered with a failure."""
-
-
-@dataclass
+@dataclass(frozen=True)
 class Transition:
-    src: State
-    dst: State
-    at: float  # monotonic
+    from_state: State
+    to_state: State
+    at: float
 
 
-@dataclass
 class CircuitBreaker:
-    clock: Clock
-    failure_threshold: int = 3
-    recovery_s: float = 10.0
-    state: State = State.CLOSED
-    consecutive_failures: int = 0
-    opened_at: float = 0.0
-    probe_in_flight: bool = False
-    transitions: list[Transition] = field(default_factory=list)
+    def __init__(
+        self, failure_threshold: int, cooldown_s: float, clock: Callable[[], float]
+    ) -> None:
+        self.failure_threshold = failure_threshold
+        self.cooldown_s = cooldown_s
+        self._clock = clock
+        self.state = State.CLOSED
+        self.failures = 0
+        self.opened_at = 0.0
+        self.probe_in_flight = False
+        self.transitions: deque[Transition] = deque(maxlen=20)
+        # Guards the state fields. Held only while deciding and recording, never while
+        # the upstream call runs, so a slow upstream does not serialize every request.
+        self._lock = asyncio.Lock()
 
-    # -- state machine -------------------------------------------------
-    def _move(self, dst: State) -> None:
-        if dst is self.state:
-            return
-        self.transitions.append(Transition(self.state, dst, self.clock.monotonic()))
-        del self.transitions[:-10]
-        self.state = dst
+    def _move(self, to: State) -> None:
+        if to is not self.state:
+            self.transitions.append(Transition(self.state, to, self._clock()))
+            self.state = to
 
-    def _sync(self) -> None:
-        """OPEN becomes HALF_OPEN lazily once the cooldown has passed."""
-        if self.state is State.OPEN and self.clock.monotonic() - self.opened_at >= self.recovery_s:
-            self._move(State.HALF_OPEN)
+    async def _admit(self) -> bool:
+        """Raise CircuitOpen if the call must not reach the upstream. Return True for a probe."""
+        async with self._lock:
+            if self.state is State.OPEN:
+                waited = self._clock() - self.opened_at
+                if waited < self.cooldown_s:
+                    raise CircuitOpen(math.ceil(self.cooldown_s - waited))
+                self._move(State.HALF_OPEN)
+            if self.state is State.HALF_OPEN:
+                if self.probe_in_flight:
+                    raise CircuitOpen(1)
+                self.probe_in_flight = True
+                return True
+            return False
 
-    def retry_after_s(self) -> int:
-        if self.state is not State.OPEN:
-            return 0
-        left = self.recovery_s - (self.clock.monotonic() - self.opened_at)
-        return max(1, math.ceil(left))
+    async def _record(self, ok: bool, probe: bool) -> None:
+        async with self._lock:
+            if probe:
+                self.probe_in_flight = False
+            elif self.state is not State.CLOSED:
+                return  # started before the trip; only the probe decides now
+            if ok:
+                self.failures = 0
+                self._move(State.CLOSED)
+                return
+            self.failures += 1
+            if probe or self.failures >= self.failure_threshold:
+                self.opened_at = self._clock()
+                self._move(State.OPEN)
 
-    def _trip(self) -> None:
-        self.opened_at = self.clock.monotonic()
-        self._move(State.OPEN)
-
-    def _before_call(self) -> bool:
-        """Raise when the call must not reach the upstream. Returns True for a probe."""
-        self._sync()
-        if self.state is State.OPEN:
-            raise CircuitOpenError(State.OPEN, self.retry_after_s())
-        if self.state is State.HALF_OPEN:
-            if self.probe_in_flight:
-                raise CircuitOpenError(State.HALF_OPEN, 1)
-            self.probe_in_flight = True
-            return True
-        return False
-
-    def _on_success(self, probe: bool) -> None:
-        if probe:
-            self.probe_in_flight = False
-        self.consecutive_failures = 0
-        self._move(State.CLOSED)
-
-    def _on_failure(self, probe: bool) -> None:
-        if probe:
-            self.probe_in_flight = False
-            self.consecutive_failures += 1
-            self._trip()
-            return
-        self.consecutive_failures += 1
-        if self.state is State.CLOSED and self.consecutive_failures >= self.failure_threshold:
-            self._trip()
-
-    async def call(self, fn: Callable[[], Awaitable[T]]) -> T:
-        probe = self._before_call()
+    async def call[T](self, fn: Callable[[], Awaitable[T]]) -> T:
+        probe = await self._admit()
+        ok = False
         try:
             result = await fn()
-        except BaseException as exc:
-            # A cancelled request (client went away) proves nothing about the upstream.
-            if isinstance(exc, asyncio.CancelledError):
-                if probe:
-                    self.probe_in_flight = False
-                raise
-            self._on_failure(probe)
-            raise
-        self._on_success(probe)
-        return result
+            ok = True
+            return result
+        finally:
+            # Also runs on cancellation, so a probe can never stay "in flight" forever.
+            await self._record(ok, probe)
 
-    # -- read side -----------------------------------------------------
-    def snapshot(self) -> dict:
-        self._sync()
-        now = self.clock.monotonic()
+    def snapshot(self) -> dict[str, Any]:
         return {
-            "state": self.state.value,
-            "consecutive_failures": self.consecutive_failures,
-            "failure_threshold": self.failure_threshold,
-            "recovery_s": self.recovery_s,
-            "retry_after_s": self.retry_after_s(),
-            "probe_in_flight": self.probe_in_flight,
+            "state": self.state,
+            "failures": self.failures,
+            "now": self._clock(),
             "transitions": [
-                {"from": t.src.value, "to": t.dst.value, "ago_s": round(now - t.at, 2)}
-                for t in reversed(self.transitions)
+                {"from": t.from_state, "to": t.to_state, "at": t.at} for t in self.transitions
             ],
         }
-
-
-class BreakerRegistry:
-    def __init__(self, clock: Clock, failure_threshold: int, recovery_s: float, max_keys: int) -> None:
-        self._clock = clock
-        self._threshold = failure_threshold
-        self._recovery = recovery_s
-        self._store: BoundedStore[str, CircuitBreaker] = BoundedStore(max_keys)
-
-    def get(self, key: str) -> CircuitBreaker:
-        return self._store.get_or_create(
-            key, lambda: CircuitBreaker(self._clock, self._threshold, self._recovery)
-        )
-
-    def peek(self, key: str) -> CircuitBreaker | None:
-        return self._store.get(key)
-
-    def reset(self, key: str) -> None:
-        self._store.pop(key)
-
-    def count_open(self) -> int:
-        total = 0
-        for breaker in self._store.values():
-            breaker._sync()
-            total += breaker.state is not State.CLOSED
-        return total
-
-
-class FlakyUpstream:
-    """Stand-in for a third-party service: slow sometimes, broken sometimes."""
-
-    def __init__(self, rng: random.Random | None = None) -> None:
-        self._rng = rng or random.Random()
-
-    async def call(self, failure_rate: float, latency_ms: int) -> dict:
-        jitter = self._rng.uniform(0.85, 1.15) if latency_ms else 1.0
-        await asyncio.sleep(latency_ms * jitter / 1000)
-        if self._rng.random() < failure_rate:
-            raise UpstreamError("upstream returned 500")
-        return {"ok": True}

@@ -1,74 +1,271 @@
-"""App factory. `uvicorn chaos_api.main:app` runs the service."""
+"""HTTP layer. `uvicorn chaos_api.main:app` runs it; tests call create_app() with a fake clock."""
 
-from __future__ import annotations
+import asyncio
+import hashlib
+import json
+import math
+import os
+import sqlite3
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+from typing import Annotated, Any
 
-import random
-from contextlib import asynccontextmanager
-
-from fastapi import FastAPI
-from fastapi.exceptions import RequestValidationError
+from fastapi import FastAPI, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.exceptions import HTTPException as StarletteHTTPException
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
-from . import __version__
-from .clock import Clock
-from .config import Settings
-from .middleware import BodyHygieneMiddleware, IpGuardMiddleware, RequestContextMiddleware
-from .problems import http_exception_handler, validation_handler
-from .routers import metrics, misc, pay, query, ratelimit, upstream
-from .services import Services
+from .breaker import CircuitBreaker, CircuitOpen
+from .idempotency import IdempotencyStore, KeyReused, TooManyKeys
+from .ratelimit import RateLimiter
 
-EXPOSED_HEADERS = [
-    "X-Request-ID",
-    "Server-Timing",
-    "X-Response-Time-Ms",
-    "X-RateLimit-Limit",
-    "X-RateLimit-Remaining",
-    "X-RateLimit-Reset",
-    "X-RateLimit-Scope",
-    "Retry-After",
-    "X-Circuit-State",
-    "Idempotency-Replayed",
+PORTFOLIO_ORIGIN = "https://foxfordkz-cyber.github.io"
+LOCALHOST_ORIGIN = r"http://localhost(:\d+)?"  # Starlette full-matches this regex
+
+PRODUCTS = [
+    ("USB-C cable", 1990),
+    ("Mechanical keyboard", 32900),
+    ("Wireless headphones", 18990),
+    ("Power bank", 12490),
+    ("Thermos", 7490),
+    ("Desk lamp", 11990),
 ]
 
-DESCRIPTION = """
-A small service whose only job is to be attacked. Each `/chaos/*` route is a
-real defence: token-bucket rate limiting, a circuit breaker, idempotency keys
-with async locks, strict validation with bound SQL parameters, and a live SSE
-telemetry stream. Errors are `application/problem+json`.
-"""
+
+@dataclass(frozen=True)
+class Settings:
+    rate_capacity: int = 5
+    rate_refill_per_s: float = 1.0
+    max_rate_keys: int = 10_000
+    breaker_failure_threshold: int = 3
+    breaker_cooldown_s: float = 10.0
+    idempotency_ttl_s: float = 3600.0
+    max_idempotency_keys: int = 10_000
+    max_idempotency_keys_per_client: int = 50
+    max_streams: int = 20
+    stream_ttl_s: float = 60.0
+    stream_interval_s: float = 1.0
+    # Set TRUST_PROXY=1 only behind a proxy that appends the client IP to X-Forwarded-For.
+    trust_proxy: bool = field(default_factory=lambda: os.getenv("TRUST_PROXY") == "1")
 
 
-def create_app(settings: Settings | None = None, clock: Clock | None = None, seed: int | None = None) -> FastAPI:
-    settings = settings or Settings()
-    services = Services(settings=settings, clock=clock or Clock(), rng=random.Random(seed))
+class UpstreamFailed(Exception):
+    pass
 
-    @asynccontextmanager
-    async def lifespan(_: FastAPI):
-        yield
-        services.catalog.close()
 
-    app = FastAPI(title="Break My Backend", version=__version__, description=DESCRIPTION, lifespan=lifespan)
-    app.state.svc = services
+class UpstreamRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fail: bool = False
 
-    for router in (misc.router, ratelimit.router, upstream.router, pay.router, query.router, metrics.router):
-        app.include_router(router)
 
-    app.add_exception_handler(RequestValidationError, validation_handler)
-    app.add_exception_handler(StarletteHTTPException, http_exception_handler)
+class Payment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    amount: int = Field(gt=0, le=1_000_000)
+    currency: str = Field(pattern=r"^(KZT|USD|EUR)$")
 
-    # Last added runs first: CORS -> context/metrics -> body hygiene -> IP guard -> routes.
-    app.add_middleware(IpGuardMiddleware)
-    app.add_middleware(BodyHygieneMiddleware, max_body_bytes=settings.max_body_bytes)
-    app.add_middleware(RequestContextMiddleware)
+
+class ProductQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=100)
+    min_price: int = Field(default=0, ge=0)
+    max_price: int = Field(default=1_000_000, ge=0)
+    limit: int = Field(default=10, ge=1, le=50)
+
+
+@dataclass
+class Chaos:
+    """All in-memory state of one app instance. Single process, single worker on purpose."""
+
+    settings: Settings
+    clock: Callable[[], float]
+    limiter: RateLimiter
+    breaker: CircuitBreaker
+    payments: IdempotencyStore
+    db: sqlite3.Connection
+    payments_executed: int = 0
+    streams: dict[str, float] = field(default_factory=dict)  # stream id -> deadline
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "rate_limit_keys": len(self.limiter),
+            "idempotency_keys": len(self.payments),
+            "payments_executed": self.payments_executed,
+            "breaker_state": self.breaker.state,
+            "open_streams": len(self.streams),
+        }
+
+
+def open_catalog() -> sqlite3.Connection:
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price INTEGER)")
+    db.executemany("INSERT INTO products (name, price) VALUES (?, ?)", PRODUCTS)
+    db.execute("PRAGMA query_only = ON")  # second line of defence: writes now fail
+    return db
+
+
+def client_ip(request: Request, trust_proxy: bool) -> str:
+    if trust_proxy:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            # The proxy appends the address it saw, so the last entry can't be forged.
+            return forwarded.split(",")[-1].strip()
+    return request.client.host if request.client else "unknown"
+
+
+async def simulated_upstream(fail: bool) -> None:
+    if fail:
+        raise UpstreamFailed
+
+
+def create_app(
+    settings: Settings | None = None, clock: Callable[[], float] = time.monotonic
+) -> FastAPI:
+    s = settings or Settings()
+    chaos = Chaos(
+        settings=s,
+        clock=clock,
+        limiter=RateLimiter(s.rate_capacity, s.rate_refill_per_s, s.max_rate_keys, clock),
+        breaker=CircuitBreaker(s.breaker_failure_threshold, s.breaker_cooldown_s, clock),
+        payments=IdempotencyStore(
+            s.idempotency_ttl_s, s.max_idempotency_keys, s.max_idempotency_keys_per_client, clock
+        ),
+        db=open_catalog(),
+    )
+    app = FastAPI(title="Break My Backend")
+    app.state.chaos = chaos
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=list(settings.allowed_origins),
-        allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", "Idempotency-Key", "X-Chaos-Session", "X-Request-ID"],
-        expose_headers=EXPOSED_HEADERS,
-        max_age=600,
+        allow_origins=[PORTFOLIO_ORIGIN],
+        allow_origin_regex=LOCALHOST_ORIGIN,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type", "Idempotency-Key"],
+        expose_headers=["X-RateLimit-Remaining", "Retry-After", "Idempotent-Replayed"],
     )
+
+    # Every handler is `async def` on purpose: they run on the event loop thread, so the
+    # plain dicts in `chaos` are never touched by two threads at once.
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post("/chaos/rate-limit")
+    async def rate_limit(request: Request) -> JSONResponse:
+        ip = client_ip(request, s.trust_proxy)
+        decision = chaos.limiter.hit(ip)
+        headers = {"X-RateLimit-Remaining": str(decision.remaining)}
+        if not decision.allowed:
+            headers["Retry-After"] = str(decision.retry_after_s)
+            return JSONResponse({"detail": "Too many requests"}, status_code=429, headers=headers)
+        return JSONResponse(
+            {"client_ip": ip, "remaining": decision.remaining, "capacity": s.rate_capacity},
+            headers=headers,
+        )
+
+    @app.post("/chaos/upstream")
+    async def upstream(body: UpstreamRequest) -> JSONResponse:
+        try:
+            await chaos.breaker.call(lambda: simulated_upstream(body.fail))
+        except CircuitOpen as exc:
+            return JSONResponse(
+                {
+                    "detail": "Circuit open, upstream not called",
+                    "breaker": chaos.breaker.snapshot(),
+                },
+                status_code=503,
+                headers={"Retry-After": str(exc.retry_after_s)},
+            )
+        except UpstreamFailed:
+            return JSONResponse(
+                {"detail": "Upstream failed", "breaker": chaos.breaker.snapshot()},
+                status_code=502,
+            )
+        return JSONResponse({"upstream": "ok", "breaker": chaos.breaker.snapshot()})
+
+    @app.post("/chaos/pay", status_code=201)
+    async def pay(
+        request: Request,
+        payment: Payment,
+        idempotency_key: Annotated[str, Header(min_length=8, max_length=64)],
+    ) -> JSONResponse:
+        client = client_ip(request, s.trust_proxy)
+        fingerprint = hashlib.sha256(payment.model_dump_json().encode()).hexdigest()
+
+        async def charge() -> dict[str, Any]:
+            await asyncio.sleep(0)  # a real charge awaits a payment provider here
+            chaos.payments_executed += 1
+            return {"payment_id": uuid.uuid4().hex, **payment.model_dump()}
+
+        try:
+            body, replayed = await chaos.payments.run(client, idempotency_key, fingerprint, charge)
+        except KeyReused:
+            return JSONResponse(
+                {"detail": "Idempotency-Key already used with a different payload"},
+                status_code=409,
+            )
+        except TooManyKeys:
+            return JSONResponse(
+                {"detail": "Too many open Idempotency-Keys; they expire after 1 h"},
+                status_code=429,
+            )
+        return JSONResponse(
+            {**body, "replayed": replayed},
+            status_code=200 if replayed else 201,
+            headers={"Idempotent-Replayed": "true" if replayed else "false"},
+        )
+
+    @app.post("/chaos/query")
+    async def query(q: ProductQuery) -> JSONResponse:
+        if q.min_price > q.max_price:
+            return JSONResponse({"detail": "min_price is above max_price"}, status_code=400)
+        # Values only ever travel as bound parameters; the SQL text is a constant.
+        sql = (
+            "SELECT id, name, price FROM products"
+            " WHERE instr(lower(name), lower(?)) > 0 AND price BETWEEN ? AND ?"
+            " ORDER BY id LIMIT ?"
+        )
+        params = [q.name, q.min_price, q.max_price, q.limit]
+        rows = chaos.db.execute(sql, params).fetchall()
+        return JSONResponse(
+            {
+                "sql": sql,
+                "params": params,
+                "rows": [{"id": r[0], "name": r[1], "price": r[2]} for r in rows],
+            }
+        )
+
+    @app.get("/chaos/metrics/stream", response_model=None)
+    async def metrics_stream() -> JSONResponse | StreamingResponse:
+        now = chaos.clock()
+        # Drop slots past their deadline, so a stream whose cleanup never ran can't
+        # hold a slot for longer than one TTL.
+        chaos.streams = {sid: end for sid, end in chaos.streams.items() if end > now}
+        if len(chaos.streams) >= s.max_streams:
+            retry = math.ceil(min(chaos.streams.values()) - now)
+            return JSONResponse(
+                {"detail": "Too many open streams"},
+                status_code=503,
+                headers={"Retry-After": str(retry)},
+            )
+        stream_id = uuid.uuid4().hex
+        deadline = now + s.stream_ttl_s
+        chaos.streams[stream_id] = deadline
+
+        async def events() -> AsyncIterator[str]:
+            try:
+                while chaos.clock() < deadline:
+                    yield f"event: metrics\ndata: {json.dumps(chaos.snapshot())}\n\n"
+                    await asyncio.sleep(s.stream_interval_s)
+                yield 'event: bye\ndata: {"reason": "ttl"}\n\n'
+            finally:
+                chaos.streams.pop(stream_id, None)
+
+        return StreamingResponse(
+            events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
+        )
+
     return app
 
 

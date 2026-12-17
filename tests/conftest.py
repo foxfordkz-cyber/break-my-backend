@@ -1,35 +1,33 @@
-from __future__ import annotations
-
-import dataclasses
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
+from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
-from chaos_api.clock import FakeClock
-from chaos_api.config import Settings
-from chaos_api.main import create_app
+from chaos_api.main import Chaos, Settings, create_app
 
-ORIGIN = "https://foxfordkz-cyber.github.io"
+
+class FakeClock:
+    """Time moves only when a test says so. `step` makes every read advance time."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.step = 0.0
+
+    def __call__(self) -> float:
+        value = self.now
+        self.now += self.step
+        return value
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
 
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
-
-
-def make_settings(**overrides) -> Settings:
-    base = Settings(
-        trusted_proxy_hops=1,
-        client_ip_header="",
-        allowed_origins=(ORIGIN,),
-        guard_capacity=1000,
-        guard_refill_per_s=100.0,
-        payment_processing_s=0.05,
-        stream_interval_s=0.01,
-        upstream_timeout_s=0.2,
-    )
-    return dataclasses.replace(base, **overrides)
 
 
 @pytest.fixture
@@ -38,24 +36,31 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
-def make_client(clock: FakeClock) -> Callable[..., httpx.AsyncClient]:
-    clients: list[httpx.AsyncClient] = []
+def make_app(clock: FakeClock) -> Callable[..., FastAPI]:
+    def make(**overrides: Any) -> FastAPI:
+        settings = replace(Settings(trust_proxy=False, stream_interval_s=0), **overrides)
+        return create_app(settings, clock)
 
-    def factory(**overrides) -> httpx.AsyncClient:
-        app = create_app(make_settings(**overrides), clock=clock, seed=7)
-        client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://testserver",
-            headers={"X-Chaos-Session": "test-session-1"},
-        )
-        client.app = app  # type: ignore[attr-defined]
-        clients.append(client)
-        return client
+    return make
 
-    yield factory
+
+def client_for(app: FastAPI, ip: str = "203.0.113.7") -> httpx.AsyncClient:
+    transport = httpx.ASGITransport(app=app, client=(ip, 50000))
+    return httpx.AsyncClient(transport=transport, base_url="http://test")
 
 
 @pytest.fixture
-async def client(make_client) -> AsyncIterator[httpx.AsyncClient]:
-    async with make_client() as c:
+def app(make_app: Callable[..., FastAPI]) -> FastAPI:
+    return make_app()
+
+
+@pytest.fixture
+def chaos(app: FastAPI) -> Chaos:
+    state: Chaos = app.state.chaos
+    return state
+
+
+@pytest.fixture
+async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    async with client_for(app) as c:
         yield c

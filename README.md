@@ -1,99 +1,98 @@
 # Break My Backend
 
-A small FastAPI service whose only job is to be attacked. It powers the
-"Break My Backend" lab on [foxfordkz-cyber.github.io](https://foxfordkz-cyber.github.io/#lab):
-every button there sends a real request here, and every answer is a real HTTP
-status with real headers. You can attack it from your own terminal too.
+A small FastAPI service built to be attacked. Each `/chaos/*` endpoint is one real
+defence you can hit from a terminal and watch fail safely: real status codes, real
+headers, state that lives in the process.
 
-| Endpoint | Defence | What you can watch |
-| --- | --- | --- |
-| `POST /chaos/rate-limit` | Token bucket, 5 tokens, 0.5 token/s | `429` with `Retry-After` and `X-RateLimit-*` |
-| `POST /chaos/upstream` | Circuit breaker `CLOSED → OPEN → HALF_OPEN` | `502/504` trip it, `503` fail-fast, one recovery probe |
-| `POST /chaos/pay` | `Idempotency-Key` + per-key `asyncio.Lock` | 5 concurrent clicks, 1 charge; changed body on a used key is `409` |
-| `POST /chaos/query` | Strict Pydantic v2 + bound SQLite parameters | SQLi in a value returns 0 rows, in `sort` it is `422`, broken JSON `400` |
-| `GET /chaos/metrics/stream` | Server-Sent Events | live request count, error rate, P95 latency, your circuit state |
+| Endpoint | What it proves |
+| --- | --- |
+| `POST /chaos/rate-limit` | Per-IP token bucket (5 tokens, +1 token/s). Over the limit you get a real `429` with `Retry-After` and `X-RateLimit-Remaining`. |
+| `POST /chaos/upstream` | Circuit breaker `CLOSED → OPEN → HALF_OPEN → CLOSED`. 3 failures open it, then calls fail fast with `503` for 10 s without touching the upstream; after that one probe decides. Every transition is returned with its timestamp. |
+| `POST /chaos/pay` | `Idempotency-Key` with a per-key `asyncio.Lock`. Twenty identical concurrent requests charge once: one `201`, the rest `200` replays. Same key with a different payload is `409`. One client IP can hold at most 50 live keys (`429` after that), so it can't flood the store and evict other people's records. |
+| `POST /chaos/query` | Pydantic v2 validation plus a parameterized query on in-memory SQLite. Wrong shape is `422`, contradictory input (`min_price > max_price`) is `400`, and injection strings come back as plain data with zero rows. The response shows the constant SQL and the bound parameters. |
+| `GET /chaos/metrics/stream` | Server-Sent Events of the service's own state. At most 20 streams at once (the 21st gets `503` + `Retry-After`) and each stream closes after 60 s, so idle tabs can't pin a small instance forever. |
+| `GET /health` | Liveness check for the platform. |
 
-Full contract with state diagrams: [docs/API.md](docs/API.md). Swagger UI is at `/docs`.
+CORS allows only `https://foxfordkz-cyber.github.io` and `http://localhost` on any port.
 
-## Attack it
+## Try it
 
 ```bash
-API=https://break-my-backend.onrender.com   # your deployed URL
+API=http://127.0.0.1:8000   # or your deployed URL
 
-# 1. Drain the bucket: five 200s, then 429 with Retry-After
-for i in $(seq 1 7); do curl -s -o /dev/null -w "%{http_code} " -X POST $API/chaos/rate-limit; done; echo
+# Rate limit: five 200s, then 429
+for i in $(seq 1 6); do curl -s -o /dev/null -w "%{http_code} " -X POST $API/chaos/rate-limit; done; echo
 curl -si -X POST $API/chaos/rate-limit | grep -iE '^HTTP|retry-after|x-ratelimit'
 
-# 2. Trip the breaker, then watch it fail fast
+# Circuit breaker: 502 502 502, then 503 without calling the upstream
 for i in 1 2 3 4; do
   curl -s -o /dev/null -w "%{http_code} " -X POST $API/chaos/upstream \
-    -H 'Content-Type: application/json' -d '{"failure_rate":1.0}'
+    -H 'Content-Type: application/json' -d '{"fail":true}'
 done; echo
-curl -s $API/chaos/upstream/state
 
-# 3. Five concurrent "double clicks" with one key: one charge
-KEY=$(uuidgen)
-for i in 1 2 3 4 5; do
+# Idempotency: three parallel clicks, one charge
+for i in 1 2 3; do
   curl -s -o /dev/null -w "%{http_code} " -X POST $API/chaos/pay \
-    -H "Idempotency-Key: $KEY" -H 'Content-Type: application/json' \
-    -d '{"amount_kzt":5000,"customer":"Aigul"}' &
+    -H 'Idempotency-Key: demo-key-1' -H 'Content-Type: application/json' \
+    -d '{"amount":5000,"currency":"KZT"}' &
 done; wait; echo
-curl -s $API/chaos/pay/ledger          # {"charges":1,...}
-# Same thing without the guard, to see the race: add ?guard=off and a new key
+# Same key, different amount: 409
+curl -s -X POST $API/chaos/pay -H 'Idempotency-Key: demo-key-1' \
+  -H 'Content-Type: application/json' -d '{"amount":1,"currency":"KZT"}'
 
-# 4. Injection
-curl -s -X POST $API/chaos/query -H 'Content-Type: application/json' -d "{\"q\":\"' OR 1=1 --\"}"
-curl -s -X POST $API/chaos/query -H 'Content-Type: application/json' -d '{"q":"a","sort":"price; DROP TABLE products"}'
+# Injection is just text
+curl -s -X POST $API/chaos/query -H 'Content-Type: application/json' -d "{\"name\":\"' OR 1=1 --\"}"
 
-# 5. Live telemetry
-curl -N "$API/chaos/metrics/stream?max_events=5"
+# Live state
+curl -N $API/chaos/metrics/stream
 ```
 
 ## Run locally
 
+Needs [uv](https://docs.astral.sh/uv/).
+
 ```bash
-python -m venv .venv && . .venv/bin/activate
-pip install -r requirements-dev.txt
-pytest -q
-TRUSTED_PROXY_HOPS=0 ALLOWED_ORIGINS=http://localhost:5500 PYTHONPATH=src uvicorn chaos_api.main:app --reload
+uv sync
+uv run uvicorn chaos_api.main:app --reload
+uv run ruff check . && uv run mypy src tests && uv run pytest
 ```
+
+Tests use `httpx.AsyncClient` over `ASGITransport` and a fake clock, so time-based
+behaviour (refill, cooldown, TTL) is checked without sleeping.
 
 ## Deploy
 
-**Render (free):** New → Blueprint → this repository. `render.yaml` builds the
-Dockerfile, checks `/healthz` and runs one instance. The free plan sleeps after
-about 15 minutes idle; the first request then takes roughly 30–60 s, which the
-portfolio shows as a "waking up" state.
+`render.yaml` deploys the Dockerfile to Render's free plan. Free instances sleep when
+idle, and the first request after that waits for a cold start, roughly 30–50 s. A client
+should treat a slow first response as "waking up", not as an error.
 
-**Fly.io:** `fly launch --no-deploy --copy-config`, then `fly deploy`.
-`fly.toml` keeps `max_machines_running = 1` and lets the machine stop when idle.
+Set `TRUST_PROXY=1` only behind a proxy that appends the client address to
+`X-Forwarded-For`. `render.yaml` sets it, but see "Client IP on Render" below.
 
-After the first deploy, open `/chaos/whoami` from your browser and check that
-`ip` is your own address. If it shows a proxy address instead, every visitor
-would share one guard bucket: set `CLIENT_IP_HEADER` to the header your
-platform uses for the client IP, or change `TRUSTED_PROXY_HOPS`.
+## Limits and trade-offs
 
-## Design notes
-
-- **One process on purpose.** All state is in memory, so the service must run
-  as a single worker. Scaling out would need Redis for buckets, breakers and
-  idempotency records; that is the honest next step, not a hidden one.
-- **Per-visitor state.** State is keyed by `hash(client IP + X-Chaos-Session)`
-  so two people on the same Wi-Fi don't break each other's demo. A separate
-  per-IP guard (60 burst, 2 req/s) means rotating session ids can't be used to
-  hammer the server.
-- **Errors are RFC 9457 problem details** (`application/problem+json`).
-- **409 vs 422 for a reused key.** The IETF Idempotency-Key draft suggests 422
-  for a changed payload and 409 for a request still in flight. Here concurrent
-  requests wait on the lock instead of failing, and a changed payload is 409.
-- **Bounded memory.** Every per-visitor map is an LRU capped at 10 000 entries,
-  bodies are capped at 8 KB, streams at 3 per IP and 100 in total.
-
-| Env var | Default | Meaning |
-| --- | --- | --- |
-| `TRUSTED_PROXY_HOPS` | `1` | Which `X-Forwarded-For` entry (from the right) is the client |
-| `CLIENT_IP_HEADER` | empty | Use this header for the client IP instead, e.g. `fly-client-ip` |
-| `ALLOWED_ORIGINS` | empty | Extra CORS origins; the portfolio origin is always allowed |
-| `GUARD_CAPACITY` / `GUARD_REFILL_PER_S` | `60` / `2` | Per-IP guard bucket |
-| `PAYMENT_PROCESSING_S` | `0.3` | Simulated charge time (wide enough for real overlaps) |
-| `STREAM_INTERVAL_S` | `1` | Seconds between SSE events |
+- **One process, one worker.** All state is in memory. Two workers would each have their
+  own buckets and locks, and the idempotency guarantee would break. Scaling out means
+  moving this state to Redis or a database.
+- **Bounded memory.** Rate-limit buckets: at most 10,000 IPs (least recently used is
+  dropped). Idempotency records: at most 10,000, each kept for 1 hour, and at most 50 per
+  client IP. Breaker history: last 20 transitions. Streams: 20.
+- **Idempotency under a flood.** Because of the per-IP cap, one client can't evict anyone
+  else's record. Pushing out records early needs more than 200 IPs that each hold
+  50 live keys. Many people behind one NAT share those 50 keys.
+- **Client IP on Render (not verified yet).** `client_ip()` takes the last
+  `X-Forwarded-For` entry. That is right only if Render's edge appends the real client
+  address last, which has not been checked on a real deploy. Check it after deploying:
+  `client_ip` in a `/chaos/rate-limit` response must be your own address. If the mapping
+  is wrong, visitors share rate-limit buckets and idempotency scopes, so a visitor who
+  reuses someone else's `Idempotency-Key` (for example the `demo-key-1` from this README)
+  would get that person's stored payment back.
+- **Streams are not capped per IP.** One client can open all 20 SSE slots. Each slot
+  frees itself after 60 s, but a client that keeps reconnecting can keep them busy. The
+  fix would be a small per-IP stream limit; it isn't added because a blocked stream is
+  only a display problem and doesn't hurt the other endpoints.
+- **Evicting a bucket resets it.** An IP whose bucket was dropped starts again with a
+  full bucket. With 10,000 slots that needs a lot of distinct IPs, but it is not a hard
+  guarantee.
+- **The breaker is global.** It protects one shared upstream, so one visitor can open it
+  for everyone. That is how a real breaker behaves, and it is the point of the demo.

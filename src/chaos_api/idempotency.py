@@ -1,89 +1,97 @@
-"""Idempotency-Key handling: one charge per key, however many clicks arrive."""
-
-from __future__ import annotations
+"""Run a handler at most once per Idempotency-Key and replay its result afterwards."""
 
 import asyncio
-import hashlib
-import json
-from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
-
-from .clock import Clock
-from .lru import BoundedStore
+from collections import Counter, OrderedDict
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
 
 
-def fingerprint(payload: dict[str, Any]) -> str:
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(canonical.encode()).hexdigest()
+class KeyReused(Exception):
+    """The key was already used with a different payload."""
+
+
+class TooManyKeys(Exception):
+    """The client already holds its maximum number of live keys."""
 
 
 @dataclass(frozen=True)
-class StoredResponse:
+class Stored:
     fingerprint: str
-    status_code: int
     body: dict[str, Any]
-    created_at: float
+    at: float
 
 
-class IdempotencyConflict(Exception):
-    """Key already used with a different request body."""
-
-
-Handler = Callable[[], Awaitable[tuple[int, dict[str, Any]]]]
+@dataclass
+class KeyLock:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0  # requests holding or waiting on the lock
 
 
 class IdempotencyStore:
-    def __init__(self, clock: Clock, ttl_s: float, max_keys: int) -> None:
+    def __init__(
+        self, ttl_s: float, max_keys: int, max_keys_per_client: int, clock: Callable[[], float]
+    ) -> None:
+        self._ttl_s = ttl_s
+        self._max_keys = max_keys
+        self._max_keys_per_client = max_keys_per_client
         self._clock = clock
-        self._ttl = ttl_s
-        self._records: BoundedStore[str, StoredResponse] = BoundedStore(max_keys)
-        # key -> [lock, number of requests holding or waiting on it]
-        self._locks: dict[str, list[Any]] = {}
+        # Keys are (client, Idempotency-Key) tuples: no separator that an IPv6 address could fake.
+        # Insertion order is time order, so the oldest entry is always first.
+        self._done: OrderedDict[tuple[str, str], Stored] = OrderedDict()
+        self._locks: dict[tuple[str, str], KeyLock] = {}
+        # Live keys per client, so one client can't fill the store and evict everyone else.
+        self._per_client: Counter[str] = Counter()
 
-    def _fresh(self, key: str) -> StoredResponse | None:
-        record = self._records.get(key)
-        if record and self._clock.monotonic() - record.created_at > self._ttl:
-            self._records.pop(key)
-            return None
-        return record
+    def __len__(self) -> int:
+        return len(self._done)
 
-    async def run(self, key: str, fp: str, handler: Handler) -> tuple[StoredResponse, bool]:
-        """Guarded path. Returns (response, replayed)."""
-        entry = self._locks.setdefault(key, [asyncio.Lock(), 0])
-        entry[1] += 1
+    def _evict(self) -> None:
+        now = self._clock()
+        while self._done:
+            oldest = next(iter(self._done.values()))
+            if now - oldest.at < self._ttl_s and len(self._done) <= self._max_keys:
+                return
+            (client, _), _ = self._done.popitem(last=False)
+            self._release(client)
+
+    def _release(self, client: str) -> None:
+        self._per_client[client] -= 1
+        if self._per_client[client] == 0:
+            del self._per_client[client]
+
+    async def run(
+        self,
+        client: str,
+        idempotency_key: str,
+        fingerprint: str,
+        handler: Callable[[], Awaitable[dict[str, Any]]],
+    ) -> tuple[dict[str, Any], bool]:
+        """Return (body, replayed). Raise KeyReused or TooManyKeys."""
+        key = (client, idempotency_key)
+        key_lock = self._locks.setdefault(key, KeyLock())
+        key_lock.users += 1
         try:
-            async with entry[0]:
-                record = self._fresh(key)
-                if record is not None:
-                    if record.fingerprint != fp:
-                        raise IdempotencyConflict(key)
-                    return record, True
-                status, body = await handler()
-                record = StoredResponse(fp, status, body, self._clock.monotonic())
-                # Only successful outcomes are remembered, so a failed attempt can be retried.
-                if status < 500:
-                    self._records.set(key, record)
-                return record, False
+            async with key_lock.lock:
+                self._evict()
+                stored = self._done.get(key)
+                if stored is not None:
+                    if stored.fingerprint != fingerprint:
+                        raise KeyReused(key)
+                    return stored.body, True
+                if self._per_client[client] >= self._max_keys_per_client:
+                    raise TooManyKeys(client)
+                # Count the key before awaiting, so parallel requests can't overshoot the cap.
+                self._per_client[client] += 1
+                try:
+                    body = await handler()
+                except BaseException:
+                    self._release(client)  # nothing is stored, so a retry runs again
+                    raise
+                self._done[key] = Stored(fingerprint, body, self._clock())
+                self._evict()
+                return body, False
         finally:
-            entry[1] -= 1
-            if entry[1] == 0:
-                self._locks.pop(key, None)
-
-    async def run_unguarded(self, key: str, fp: str, handler: Handler) -> tuple[StoredResponse, bool]:
-        """The classic bug, kept for contrast: check, await, then act.
-
-        Every request that arrives while the first one is still awaiting passes
-        the check, so concurrent clicks are all charged. The body is not
-        compared either, so a changed amount gets the old answer.
-        """
-        record = self._fresh(key)
-        if record is not None:
-            return record, True
-        status, body = await handler()
-        record = StoredResponse(fp, status, body, self._clock.monotonic())
-        self._records.set(key, record)
-        return record, False
-
-    def drop_prefix(self, prefix: str) -> None:
-        for key in [k for k in list(self._records._data) if k.startswith(prefix)]:
-            self._records.pop(key)
+            key_lock.users -= 1
+            if key_lock.users == 0:
+                del self._locks[key]  # keeps the lock table as small as the in-flight requests
