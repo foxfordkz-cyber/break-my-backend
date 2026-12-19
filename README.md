@@ -194,6 +194,35 @@ On Render:
 - The rate-limit and idempotency rows are only meaningful once the client IP mapping is
   checked (see "Client IP on Render").
 
+#### Reachability only: `--health-only`
+
+The full run is a **logic check**: it proves the rate limiter, idempotency store and
+stream cap behave, and it has side effects to do so. `--health-only` is a
+**reachability check** for a reviewer or whoever is on call: it answers "is the process up
+and answering?" and nothing more.
+
+```bash
+python scripts/verify_deploy.py --health-only http://127.0.0.1:8000
+```
+
+```text
+check        result  detail
+GET /health  PASS    200 {'status': 'ok'}
+```
+
+- It sends exactly one `GET /health`: no `/chaos` calls, no payment, no SSE stream, no
+  retry, and it does not touch your rate-limit bucket.
+- A redirect fails the check (`HTTP 301 (redirects are not followed)`) instead of being
+  followed, so a wrong base URL can't send the probe somewhere else.
+- It passes only on `200`, `Content-Type: application/json` and a body of exactly
+  `{"status": "ok"}`. On any other status, invalid JSON or an unexpected shape, the row
+  names the problem but never prints the response body, the redirect target or the URL.
+- The base URL must be `http://` or `https://`, without credentials, query or fragment.
+  Exit code `0` means up, `1` means the check failed, `2` means bad arguments.
+- The default timeout is 15 s (at most 120). A sleeping free-plan instance can take
+  longer to wake, so pass `--timeout 90` if a `FAIL` might just be a cold start.
+- A `PASS` says nothing about the limits or idempotency. Run the full script for that.
+
 ## Limits and trade-offs
 
 - **One process, one worker.** All state is in memory. Two workers would each have their
