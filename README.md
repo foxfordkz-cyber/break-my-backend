@@ -118,6 +118,28 @@ slow upstream, duplicate requests, clock skew), what the service does, and the t
 proves it. The simulated upstream is cancelled after `upstream_timeout_s` (2 s by default);
 a timeout returns `504` and counts as a breaker failure, like a `502`.
 
+### SSE slots come back
+
+The stream cap is only useful if a slot is returned when a stream ends, however it ends.
+`tests/test_stream_lifecycle.py` checks that on a real uvicorn server on `127.0.0.1` with
+one slot and a fake clock: a single stream holds the slot and `chaos_active_streams` reads
+`1`; after a TCP reset or a normal close, before anything is read or after the first
+event, the slot is free, the gauge is `0`, no request task is left and a reconnect gets
+`200`; the 60 s TTL ends a stream with `event: bye` and frees its slot. Disconnects while a
+write is stuck, and a disconnect racing the TTL, are driven over ASGI so the order of
+events is exact. No network beyond loopback, no fixed sleeps, every wait capped at 5 s.
+
+```bash
+uv run --locked pytest -v tests/test_stream_lifecycle.py
+```
+
+These tests found a leak: a client that vanished while the headers were being written
+held its slot until the TTL, and one that vanished while an event was being written held
+it until garbage collection. Under uvicorn the second case needs a client that stops
+reading until the server's write buffer is full and then goes away; uvicorn writes headers
+without waiting, so the first case shows up with other ASGI servers. `SlotStreamingResponse`
+now frees the slot when the response ends, whatever the reason.
+
 ## Load test
 
 `loadtest/locustfile.py` (Locust is a dev dependency only) has three scenarios: ten

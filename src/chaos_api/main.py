@@ -8,7 +8,7 @@ import os
 import sqlite3
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_PLAIN_0_0_4, generate_latest
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.types import Receive, Scope, Send
 
 from .breaker import CircuitBreaker, CircuitOpen
 from .idempotency import IdempotencyStore, KeyReused, TooManyKeys
@@ -105,6 +106,30 @@ class Chaos:
             "breaker_state": self.breaker.state,
             "open_streams": len(self.streams),
         }
+
+
+class SlotStreamingResponse(StreamingResponse):
+    """A stream that frees its slot when the response ends, however it ends.
+
+    The generator's own `finally` is not enough: if the client is gone while the headers
+    are being written, the generator never starts and its `finally` never runs; if the
+    client is gone while an event is being written, the suspended generator is closed only
+    whenever the garbage collector finds it. Either way the slot stayed taken.
+    """
+
+    def __init__(
+        self, events: AsyncGenerator[str, None], release: Callable[[], None], **kwargs: Any
+    ) -> None:
+        super().__init__(events, **kwargs)
+        self.events = events
+        self.release = release
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.release()
+            await self.events.aclose()  # run the generator's cleanup now, not at GC
 
 
 def open_catalog() -> sqlite3.Connection:
@@ -303,17 +328,23 @@ def create_app(
         deadline = now + s.stream_ttl_s
         chaos.streams[stream_id] = deadline
 
-        async def events() -> AsyncIterator[str]:
+        def release() -> None:
+            chaos.streams.pop(stream_id, None)  # idempotent: TTL and disconnect may both call it
+
+        async def events() -> AsyncGenerator[str, None]:
             try:
                 while chaos.clock() < deadline:
                     yield f"event: metrics\ndata: {json.dumps(chaos.snapshot())}\n\n"
                     await asyncio.sleep(s.stream_interval_s)
                 yield 'event: bye\ndata: {"reason": "ttl"}\n\n'
             finally:
-                chaos.streams.pop(stream_id, None)
+                release()
 
-        return StreamingResponse(
-            events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
+        return SlotStreamingResponse(
+            events(),
+            release,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache"},
         )
 
     return app
