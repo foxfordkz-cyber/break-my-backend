@@ -183,6 +183,12 @@ a raw path), with the status code and an error status for `5xx`. Inside it:
 An incoming `traceparent` header is honoured, so a caller's trace continues into this
 service. Browsers can't send it, because CORS doesn't allow that header.
 
+## SLOs
+
+[docs/SLO.md](docs/SLO.md) proposes three SLOs (`/health` availability, `/chaos/pay`
+latency and errors) with the PromQL that computes them from `/metrics`. The targets are
+proposals: nothing scrapes the deployment yet, so none of them is measured.
+
 ## Load test
 
 `loadtest/locustfile.py` (Locust is a dev dependency only) has three scenarios: ten
