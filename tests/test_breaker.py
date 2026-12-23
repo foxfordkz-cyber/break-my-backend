@@ -1,9 +1,11 @@
 import asyncio
+from collections.abc import Callable
 
 import httpx
 import pytest
 
-from chaos_api.breaker import CircuitBreaker, CircuitOpen, State
+from chaos_api.breaker import CircuitOpen, State
+from chaos_api.state import Breaker
 
 from conftest import FakeClock
 
@@ -53,8 +55,10 @@ async def test_success_resets_failure_count(client: httpx.AsyncClient) -> None:
     assert (breaker["state"], breaker["failures"]) == ("closed", 1)
 
 
-async def test_half_open_lets_exactly_one_probe_through(clock: FakeClock) -> None:
-    breaker = CircuitBreaker(failure_threshold=1, cooldown_s=5, clock=clock)
+async def test_half_open_lets_exactly_one_probe_through(
+    make_breaker: Callable[..., Breaker], clock: FakeClock
+) -> None:
+    breaker = make_breaker(failure_threshold=1, cooldown_s=5)
 
     async def broken() -> None:
         raise RuntimeError
@@ -63,24 +67,27 @@ async def test_half_open_lets_exactly_one_probe_through(clock: FakeClock) -> Non
         await breaker.call(broken)
     clock.advance(5)
 
-    release = asyncio.Event()
+    admitted, release = asyncio.Event(), asyncio.Event()
 
     async def slow_ok() -> str:
+        admitted.set()
         await release.wait()
         return "ok"
 
     probe = asyncio.create_task(breaker.call(slow_ok))
-    await asyncio.sleep(0)  # let the probe get admitted (a yield, not a time wait)
-    assert breaker.state is State.HALF_OPEN
+    await admitted.wait()  # the probe is past the breaker and inside the upstream call
+    assert await breaker.current_state() is State.HALF_OPEN
     with pytest.raises(CircuitOpen):
         await breaker.call(slow_ok)
     release.set()
     assert await probe == "ok"
-    assert breaker.snapshot()["state"] == "closed"
+    assert (await breaker.snapshot())["state"] == "closed"
 
 
-async def test_cancelled_probe_does_not_wedge_half_open(clock: FakeClock) -> None:
-    breaker = CircuitBreaker(failure_threshold=1, cooldown_s=5, clock=clock)
+async def test_cancelled_probe_does_not_wedge_half_open(
+    make_breaker: Callable[..., Breaker], clock: FakeClock
+) -> None:
+    breaker = make_breaker(failure_threshold=1, cooldown_s=5)
 
     async def broken() -> None:
         raise RuntimeError
@@ -89,10 +96,54 @@ async def test_cancelled_probe_does_not_wedge_half_open(clock: FakeClock) -> Non
         await breaker.call(broken)
     clock.advance(5)
 
-    probe = asyncio.create_task(breaker.call(asyncio.Event().wait))
-    await asyncio.sleep(0)
+    admitted = asyncio.Event()
+
+    async def hang() -> None:
+        admitted.set()
+        await asyncio.Event().wait()
+
+    probe = asyncio.create_task(breaker.call(hang))
+    await admitted.wait()
     probe.cancel()
     with pytest.raises(asyncio.CancelledError):
         await probe
-    assert breaker.probe_in_flight is False
-    assert breaker.state is State.OPEN  # a cancelled probe counts as a failure
+    assert await breaker.current_state() is State.OPEN  # a cancelled probe counts as a failure
+    clock.advance(5)
+
+    async def ok() -> str:
+        return "ok"
+
+    assert await breaker.call(ok) == "ok"  # the next probe is admitted, not refused
+
+
+async def test_clock_going_back_does_not_stretch_a_dead_probes_lease(
+    backend: str, make_breaker: Callable[..., Breaker], clock: FakeClock
+) -> None:
+    if backend == "memory":
+        pytest.skip("no lease in memory: the in-process probe flag clears when the call ends")
+    breaker = make_breaker(failure_threshold=1, cooldown_s=5)
+
+    async def broken() -> None:
+        raise RuntimeError
+
+    with pytest.raises(RuntimeError):
+        await breaker.call(broken)
+    clock.advance(5)
+    admitted = asyncio.Event()
+
+    async def hang() -> None:
+        admitted.set()
+        await asyncio.Event().wait()
+
+    dead = asyncio.create_task(breaker.call(hang))  # stands in for a worker that died mid-probe
+    await admitted.wait()
+    clock.advance(-1000)
+
+    async def ok() -> str:
+        return "ok"
+
+    with pytest.raises(CircuitOpen):
+        await breaker.call(ok)  # the lease still holds, but now for one cooldown at most
+    clock.advance(5)
+    assert await breaker.call(ok) == "ok"
+    dead.cancel()

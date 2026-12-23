@@ -27,15 +27,16 @@ needs a network or real sleeps longer than 10 ms.
 | Retry after the key expired | fake clock +3600 s | Key is gone, so the retry charges again (documented 1 h TTL) | [`test_key_expires_after_ttl`](../tests/test_pay.py) |
 | One client floods fresh keys | 100 keys from one IP | `429` after 50 open keys per client; another client's stored payment still replays | [`test_flood_from_one_ip_cannot_evict_another_clients_record`](../tests/test_pay.py) |
 | Fresh keys in parallel | 20 keys at once, cap 5 | Exactly 5 succeed; the cap is counted before the charge awaits | [`test_parallel_fresh_keys_cannot_overshoot_the_per_client_cap`](../tests/test_pay.py) |
-| Wall clock changes (NTP step, DST) | default app clock | State uses `time.monotonic`, which wall-clock changes don't move | [`test_default_clock_ignores_wall_clock_changes`](../tests/test_faults.py) |
+| Duplicate requests on two workers | `uvicorn --workers 2`, 40 keys × 8 identical requests | With `STATE_BACKEND=redis` every key gets one `201` and seven replays | [`test_two_workers_with_redis_charge_each_key_once`](../tests/test_workers.py) |
+| Same, with the in-memory backend (negative control) | as above, `STATE_BACKEND=memory` | At least one key is charged twice: why the memory backend needs one worker | [`test_two_workers_with_memory_can_charge_a_key_twice`](../tests/test_workers.py) |
+| Wall clock changes (NTP step, DST) | default app clock | The memory backend uses `time.monotonic`, which wall-clock changes don't move (Redis needs wall-clock time; see the clock-back rows) | [`test_default_clock_ignores_wall_clock_changes`](../tests/test_faults.py) |
 | Clock goes back: rate limit | fake clock −3600 s after draining | No tokens are granted for negative time: `429`, `Retry-After: 1` | [`test_clock_going_back_does_not_refill_the_bucket`](../tests/test_faults.py) |
 | Clock goes back: payment | fake clock −3600 s after a charge | The stored payment still replays; one charge | [`test_clock_going_back_keeps_the_payment_replayable`](../tests/test_faults.py) |
 | Clock goes back: open breaker | fake clock −1000 s while open | `Retry-After` stays at most the 10 s cooldown, and the breaker probes 10 s later | [`test_clock_going_back_while_open_waits_at_most_one_cooldown`](../tests/test_faults.py) |
 
 ## Not covered here
 
-- Two workers sharing nothing: duplicates that land on different processes are charged
-  twice with the in-memory state. The Redis backend PR adds a two-worker test for this.
-- A process crash mid-charge: in-memory state is lost with the process.
+- A process crash mid-charge: in-memory state is lost with the process. With Redis the
+  key's 30 s claim lease expires and a retry charges; no test kills a worker mid-charge.
 - A clock that goes back and then forward again refills the bucket for the whole gap,
   but never above capacity (5 tokens).
