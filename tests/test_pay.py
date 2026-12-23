@@ -32,6 +32,24 @@ async def test_retry_replays_without_second_charge(client: httpx.AsyncClient, ch
     assert chaos.payments_executed == 1
 
 
+async def test_retry_through_another_proxy_is_still_a_retry(
+    make_app: Callable[..., FastAPI],
+) -> None:
+    # Render's internal hop differs between requests; the visitor does not.
+    app = make_app(trust_proxy=True, client_ip_header="CF-Connecting-IP")
+    statuses = []
+    async with client_for(app) as c:
+        for hop in ("10.25.36.213", "10.29.87.5", "10.25.36.213"):
+            headers = {
+                "Idempotency-Key": "key-hops-1",
+                "X-Forwarded-For": f"9.9.9.9, {hop}",
+                "CF-Connecting-IP": "9.9.9.9",
+            }
+            statuses.append((await c.post("/chaos/pay", json=BODY, headers=headers)).status_code)
+    assert statuses == [201, 200, 200]
+    assert app.state.chaos.payments_executed == 1
+
+
 async def test_same_key_different_payload_is_409(client: httpx.AsyncClient, chaos: Chaos) -> None:
     await pay(client, "key-00002")
     r = await pay(client, "key-00002", {"amount": 9999, "currency": "KZT"})

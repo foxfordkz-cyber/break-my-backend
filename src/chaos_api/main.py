@@ -62,6 +62,15 @@ class Settings:
     upstream_timeout_s: float = 2.0
     # Set TRUST_PROXY=1 only behind a proxy that appends the client IP to X-Forwarded-For.
     trust_proxy: bool = field(default_factory=lambda: os.getenv("TRUST_PROXY") == "1")
+    # A header that holds only the visitor's address. Use it when the proxy in front always sets
+    # it and a visitor can't. Render sets RENDER and sits behind Cloudflare, which refuses a
+    # request that already carries CF-Connecting-IP. There X-Forwarded-For ends with an
+    # internal address that changes between requests.
+    client_ip_header: str = field(
+        default_factory=lambda: os.getenv(
+            "CLIENT_IP_HEADER", "CF-Connecting-IP" if os.getenv("RENDER") else ""
+        )
+    )
     # DEBUG_CLIENT_IP=1 adds GET /debug/client-ip for checking the proxy once after a deploy.
     debug_client_ip: bool = field(default_factory=lambda: os.getenv("DEBUG_CLIENT_IP") == "1")
     # The largest real body is under 200 bytes; anything far bigger is an attack or a bug.
@@ -158,12 +167,12 @@ def open_catalog() -> sqlite3.Connection:
     return db
 
 
-def client_ip(request: Request, trust_proxy: bool) -> str:
-    if trust_proxy:
-        forwarded = request.headers.get("x-forwarded-for", "")
-        if forwarded:
-            # The proxy appends the address it saw, so the last entry can't be forged.
-            return forwarded.split(",")[-1].strip()
+def client_ip(request: Request, s: Settings) -> str:
+    if s.client_ip_header and (address := request.headers.get(s.client_ip_header)):
+        return address
+    if s.trust_proxy and (forwarded := request.headers.get("x-forwarded-for")):
+        # The proxy appends the address it saw, so the last entry can't be forged.
+        return forwarded.split(",")[-1].strip()
     return request.client.host if request.client else "unknown"
 
 
@@ -291,13 +300,13 @@ def create_app(
             return {
                 "x_forwarded_for": request.headers.get("x-forwarded-for"),
                 "peer": request.client.host if request.client else None,
-                "client_ip": client_ip(request, s.trust_proxy),
+                "client_ip": client_ip(request, s),
                 "trust_proxy": s.trust_proxy,
             }
 
     @app.post("/chaos/rate-limit")
     async def rate_limit(request: Request) -> JSONResponse:
-        ip = client_ip(request, s.trust_proxy)
+        ip = client_ip(request, s)
         decision = await chaos.limiter.hit(ip)
         trace.get_current_span().set_attribute("chaos.rate_limit.allowed", decision.allowed)
         headers = {"X-RateLimit-Remaining": str(decision.remaining)}
@@ -353,7 +362,7 @@ def create_app(
         payment: Payment,
         idempotency_key: Annotated[str, Header(min_length=8, max_length=64)],
     ) -> JSONResponse:
-        client = client_ip(request, s.trust_proxy)
+        client = client_ip(request, s)
         fingerprint = hashlib.sha256(payment.model_dump_json().encode()).hexdigest()
 
         async def charge() -> dict[str, Any]:

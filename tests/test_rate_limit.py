@@ -4,6 +4,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from chaos_api.main import Settings
 from chaos_api.state import Limiter
 
 from conftest import FakeClock, client_for
@@ -45,6 +46,26 @@ async def test_forwarded_for_is_used_only_when_proxy_is_trusted(
     async with client_for(app) as c:
         r = await c.post("/chaos/rate-limit", headers={"X-Forwarded-For": "1.1.1.1, 9.9.9.9"})
         assert r.json()["client_ip"] == "9.9.9.9"  # the entry the proxy appended
+
+
+async def test_client_ip_header_wins_over_forwarded_for(make_app: Callable[..., FastAPI]) -> None:
+    app = make_app(trust_proxy=True, client_ip_header="CF-Connecting-IP")
+    forwarded = {"X-Forwarded-For": "1.1.1.1, 10.25.36.213"}
+    async with client_for(app) as c:
+        r = await c.post("/chaos/rate-limit", headers={**forwarded, "CF-Connecting-IP": "9.9.9.9"})
+        assert r.json()["client_ip"] == "9.9.9.9"
+        r = await c.post("/chaos/rate-limit", headers=forwarded)
+        assert r.json()["client_ip"] == "10.25.36.213"  # header missing: as before
+
+
+def test_render_uses_the_cloudflare_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CLIENT_IP_HEADER", raising=False)
+    monkeypatch.delenv("RENDER", raising=False)
+    assert Settings().client_ip_header == ""
+    monkeypatch.setenv("RENDER", "true")
+    assert Settings().client_ip_header == "CF-Connecting-IP"
+    monkeypatch.setenv("CLIENT_IP_HEADER", "X-Real-IP")
+    assert Settings().client_ip_header == "X-Real-IP"
 
 
 async def test_refill_never_exceeds_capacity(
