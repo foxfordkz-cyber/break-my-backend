@@ -75,10 +75,24 @@ class IdempotencyStore:
             async with key_lock.lock:
                 self._evict()
                 stored = self._done.get(key)
+                if stored is not None and self._clock() - stored.at >= self._ttl_s:
+                    del self._done[key]
+                    self._release(client)
+                    stored = None
                 if stored is not None:
                     if stored.fingerprint != fingerprint:
                         raise KeyReused(key)
                     return stored.body, True
+                if self._per_client[client] >= self._max_keys_per_client:
+                    now = self._clock()
+                    expired = [
+                        k
+                        for k, v in self._done.items()
+                        if k[0] == client and now - v.at >= self._ttl_s
+                    ]
+                    for expired_key in expired:
+                        del self._done[expired_key]
+                        self._release(client)
                 if self._per_client[client] >= self._max_keys_per_client:
                     raise TooManyKeys(client)
                 # Count the key before awaiting, so parallel requests can't overshoot the cap.

@@ -3,6 +3,7 @@
 tests/test_redis_shared.py checks the same retry against a real one.
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
@@ -59,3 +60,38 @@ async def test_saving_gives_up_after_four_tries_and_never_charges_again(clock: F
     with pytest.raises(RedisConnectionError):
         await pay(redis, clock)
     assert redis.ran == ["claim", "charge"] + ["complete"] * 4
+
+
+async def test_cancel_during_save_still_finishes_saving_the_charge(clock: FakeClock) -> None:
+    save_started, allow_save = asyncio.Event(), asyncio.Event()
+    saved = False
+
+    class SlowSave:
+        def register_script(self, source: str) -> Callable[..., Awaitable[Any]]:
+            async def script(args: list[str | int]) -> Any:
+                nonlocal saved
+                if source == CLAIM:
+                    return ["claimed"]
+                if source == COMPLETE:
+                    save_started.set()
+                    await allow_save.wait()
+                    saved = True
+                    return 1
+                return 0
+
+            return script
+
+    store = RedisIdempotencyStore(cast(Redis, SlowSave()), "test:", 3600, 10, 10, clock)
+
+    async def charge() -> dict[str, Any]:
+        return {"payment_id": "p1"}
+
+    task = asyncio.create_task(store.run("c", "k", "fp", charge))
+    await save_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    allow_save.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert saved is True

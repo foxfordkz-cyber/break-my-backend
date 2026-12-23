@@ -68,6 +68,8 @@ local prefix, member, client = ARGV[7], ARGV[8], ARGV[9]
 local record, per_client = prefix .. 'idem:' .. member, prefix .. 'idem:client:' .. client
 forget_expired(prefix, now - ttl)
 redis.call('ZREMRANGEBYSCORE', per_client, '-inf', now - ttl)  -- leases of dead workers
+local done_at = redis.call('ZSCORE', prefix .. 'idem:done', member)
+if done_at and tonumber(done_at) <= now - ttl then forget(prefix, member) end
 local raw = redis.call('GET', record)
 if raw then
   local saved = cjson.decode(raw)
@@ -75,7 +77,15 @@ if raw then
   if saved.fingerprint ~= fingerprint then return {'conflict'} end
   return {'replay', saved.body}
 end
-if redis.call('ZCARD', per_client) >= cap then return {'too_many'} end
+if redis.call('ZCARD', per_client) >= cap then
+  -- Drop slots whose record already expired (such as a dead worker's 30 s lease).
+  for _, m in ipairs(redis.call('ZRANGE', per_client, 0, -1)) do
+    if redis.call('EXISTS', prefix .. 'idem:' .. m) == 0 then
+      redis.call('ZREM', per_client, m)
+    end
+  end
+  if redis.call('ZCARD', per_client) >= cap then return {'too_many'} end
+end
 -- SET NX is the claim. The lease frees the key if this worker dies mid-charge.
 local value = cjson.encode({state = 'pending', owner = owner})
 redis.call('SET', record, value, 'NX', 'PX', lease_ms)
@@ -254,6 +264,7 @@ class RedisIdempotencyStore:
         self._claim = redis.register_script(CLAIM)
         self._complete = redis.register_script(COMPLETE)
         self._abort = redis.register_script(ABORT)
+        self._pending_saves: set[asyncio.Task[None]] = set()
 
     async def size(self) -> int:
         return int(await self._redis.zcard(self._prefix + "idem:done"))
@@ -298,19 +309,31 @@ class RedisIdempotencyStore:
             # Nothing is stored, so a retry runs again. Shielded: this also runs on cancel.
             await asyncio.shield(self._abort(args=[self._prefix, member, owner]))
             raise
-        await self._save(
-            [
-                _t(self._clock()),
-                math.ceil(self._ttl_s * 1000),
-                owner,
-                self._max_keys,
-                self._prefix,
-                member,
-                fingerprint,
-                json.dumps(body),
-            ]
-        )
+        save_args: list[str | int] = [
+            _t(self._clock()),
+            math.ceil(self._ttl_s * 1000),
+            owner,
+            self._max_keys,
+            self._prefix,
+            member,
+            fingerprint,
+            json.dumps(body),
+        ]
+        save_task = asyncio.create_task(self._save(save_args))
+        try:
+            await asyncio.shield(save_task)
+        except asyncio.CancelledError:
+            # The charge already ran; let the save finish so a retry replays instead of charging
+            # twice. Keep a strong reference until done and retrieve any background error.
+            self._pending_saves.add(save_task)
+            save_task.add_done_callback(self._finish_background_save)
+            raise
         return body, False
+
+    def _finish_background_save(self, task: asyncio.Task[None]) -> None:
+        self._pending_saves.discard(task)
+        if not task.cancelled():
+            task.exception()
 
     async def _save(self, args: list[str | int]) -> None:
         """Store a finished charge. The money has moved, so a lost connection is retried.

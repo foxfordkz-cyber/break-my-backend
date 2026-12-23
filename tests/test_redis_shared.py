@@ -1,17 +1,19 @@
 """Two app instances on one Redis behave like one service. Memory instances can't."""
 
 import asyncio
+import json
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
+from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from chaos_api.redis_state import RedisIdempotencyStore
 from chaos_api.state import Store
 
-from conftest import client_for, fresh_prefix
+from conftest import FakeClock, client_for, fresh_prefix
 
 pytestmark = [pytest.mark.anyio, pytest.mark.parametrize("backend", ["redis"], indirect=True)]
 
@@ -73,3 +75,64 @@ async def test_connection_lost_after_the_charge_keeps_the_payment(
     retry = store.run("c", "k", "fp", charge)
     assert await asyncio.wait_for(retry, 5) == ({"charge": 1}, True)
     assert (tries, charges) == (2, 1)
+
+
+async def test_expired_pending_lease_does_not_leak_per_client_quota(
+    redis_client: Redis | None, clock: FakeClock
+) -> None:
+    assert redis_client is not None
+    prefix = fresh_prefix()
+    store = RedisIdempotencyStore(
+        redis_client,
+        prefix,
+        ttl_s=3600,
+        max_keys=10,
+        max_keys_per_client=2,
+        clock=clock,
+        lease_s=0.05,
+    )
+
+    async def charge() -> dict[str, Any]:
+        return {"ok": True}
+
+    await store.run("c1", "done-1", "fp", charge)
+    # Simulate a worker crashing between CLAIM and COMPLETE: pending key has a 50 ms lease.
+    member = json.dumps(["c1", "crashed-key"])
+    claimed = await store._claim(
+        args=[str(clock()), "3600.0", "fp", 2, 50, "dead-owner", prefix, member, "c1"]
+    )
+    assert claimed == ["claimed"]
+    await asyncio.sleep(0.1)  # lease expired, while the 1 h TTL has not
+    # Client had 1 done key + 1 dead lease (cap=2): retrying must succeed instead of TooManyKeys.
+    body, replayed = await store.run("c1", "crashed-key", "fp", charge)
+    assert (body, replayed) == ({"ok": True}, False)
+
+
+async def test_cancel_during_save_still_replays_in_redis(
+    make_store: Callable[..., Store], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = make_store(ttl_s=3600, max_keys=10, max_keys_per_client=10)
+    assert isinstance(store, RedisIdempotencyStore)
+    real_complete = store._complete
+    save_started, allow_save = asyncio.Event(), asyncio.Event()
+    charges = 0
+
+    async def delayed_complete(**kwargs: Any) -> Any:
+        save_started.set()
+        await allow_save.wait()
+        return await real_complete(**kwargs)
+
+    async def charge() -> dict[str, Any]:
+        nonlocal charges
+        charges += 1
+        return {"charge": charges}
+
+    monkeypatch.setattr(store, "_complete", delayed_complete)
+    task = asyncio.create_task(store.run("c1", "cancel-save-key", "fp", charge))
+    await save_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    allow_save.set()
+    body, replayed = await asyncio.wait_for(store.run("c1", "cancel-save-key", "fp", charge), 5)
+    assert (body, replayed, charges) == ({"charge": 1}, True, 1)
