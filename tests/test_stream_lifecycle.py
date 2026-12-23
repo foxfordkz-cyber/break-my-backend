@@ -18,7 +18,8 @@ import socket
 import struct
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import pytest
@@ -27,7 +28,7 @@ from fastapi import FastAPI
 from starlette.requests import ClientDisconnect
 from starlette.types import Message
 
-from chaos_api.main import Chaos, Settings, create_app
+from chaos_api.main import Chaos
 
 from conftest import FakeClock
 
@@ -47,11 +48,11 @@ async def wait_until(condition: Callable[[], bool], what: str) -> None:
         raise AssertionError(f"{what} within {WAIT_S:g}s") from None
 
 
-def one_slot_app(clock: FakeClock, **overrides: Any) -> FastAPI:
+@pytest.fixture
+def one_slot_app(make_app: Callable[..., FastAPI]) -> Callable[..., FastAPI]:
     # stream_interval_s is huge, so after its first event a stream parks in asyncio.sleep
     # and nothing more happens until the test acts.
-    settings = Settings(trust_proxy=False, max_streams=1, stream_interval_s=3600)
-    return create_app(replace(settings, **overrides), clock)
+    return partial(make_app, max_streams=1, stream_interval_s=3600)
 
 
 @dataclass
@@ -150,8 +151,8 @@ async def serve(app: FastAPI) -> AsyncIterator[Server]:
 
 
 @pytest.fixture
-async def server(clock: FakeClock) -> AsyncIterator[Server]:
-    async with serve(one_slot_app(clock)) as s:
+async def server(one_slot_app: Callable[..., FastAPI]) -> AsyncIterator[Server]:
+    async with serve(one_slot_app()) as s:
         yield s
 
 
@@ -202,9 +203,9 @@ async def test_dropped_before_reading_anything_frees_the_slot(server: Server) ->
 
 
 async def test_ttl_ends_the_stream_frees_the_slot_and_a_new_one_opens(
-    clock: FakeClock,
+    one_slot_app: Callable[..., FastAPI], clock: FakeClock
 ) -> None:
-    async with serve(one_slot_app(clock, stream_interval_s=0)) as server:
+    async with serve(one_slot_app(stream_interval_s=0)) as server:
         for _ in range(2):  # second round: the slot the TTL freed is usable
             clock.step = 20  # every clock read moves 20 s, TTL is 60 s
             status, _, body = await server.get(STREAM)
@@ -242,13 +243,13 @@ def stream_scope(spec_version: str) -> dict[str, Any]:
     ids=["before-first-event", "after-first-event"],
 )
 async def test_disconnect_during_a_stuck_write_frees_the_slot_at_once(
-    clock: FakeClock, stuck_on: str
+    one_slot_app: Callable[..., FastAPI], stuck_on: str
 ) -> None:
     # The client vanishes while the server is still writing to it (a full socket buffer).
     # Before the fix: on the headers the generator never started, so its `finally` never
     # ran and the slot stayed taken until the TTL; on a body chunk it was freed only
     # whenever the garbage collector got round to the suspended generator.
-    app = one_slot_app(clock)
+    app = one_slot_app()
     chaos: Chaos = app.state.chaos
     writing, gone = asyncio.Event(), asyncio.Event()
     sent: list[str] = []
@@ -273,9 +274,11 @@ async def test_disconnect_during_a_stuck_write_frees_the_slot_at_once(
     assert sent.count("http.response.body") == (stuck_on == "http.response.body")
 
 
-async def test_disconnect_before_headers_frees_the_slot_on_asgi_2_4(clock: FakeClock) -> None:
+async def test_disconnect_before_headers_frees_the_slot_on_asgi_2_4(
+    one_slot_app: Callable[..., FastAPI],
+) -> None:
     # Servers on ASGI 2.4 report a gone client as OSError from send().
-    app = one_slot_app(clock)
+    app = one_slot_app()
     chaos: Chaos = app.state.chaos
 
     async def receive() -> Message:
@@ -290,11 +293,45 @@ async def test_disconnect_before_headers_frees_the_slot_on_asgi_2_4(clock: FakeC
     assert chaos.streams == {}
 
 
-async def test_disconnect_racing_the_ttl_frees_the_slot_once(clock: FakeClock) -> None:
+async def test_disconnect_while_reading_state_frees_the_slot(
+    one_slot_app: Callable[..., FastAPI], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With Redis every event waits for the state store, so a client can leave in the middle
+    # of that wait. A stalled store must not keep the slot either.
+    app = one_slot_app()
+    chaos: Chaos = app.state.chaos
+    reading, gone = asyncio.Event(), asyncio.Event()
+
+    async def stalled() -> int:
+        reading.set()
+        await asyncio.Event().wait()
+        raise AssertionError("never answers")
+
+    monkeypatch.setattr(chaos.limiter, "size", stalled)
+
+    async def receive() -> Message:
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        assert message["type"] == "http.response.start"  # no event was ever ready
+
+    call = asyncio.create_task(app(stream_scope("2.3"), receive, send))
+    await wait_until(reading.is_set, "state never read")
+    assert len(chaos.streams) == 1
+    gone.set()
+    async with asyncio.timeout(WAIT_S):
+        await call
+    assert chaos.streams == {}
+
+
+async def test_disconnect_racing_the_ttl_frees_the_slot_once(
+    one_slot_app: Callable[..., FastAPI], clock: FakeClock
+) -> None:
     # The deadline passes while the stream is parked, then the client goes before the
     # stream wakes to send `bye`. Either path may free the slot; it must end up free
     # exactly once, and a new stream must still get its own slot.
-    app = one_slot_app(clock)
+    app = one_slot_app()
     chaos: Chaos = app.state.chaos
     first_event, gone = asyncio.Event(), asyncio.Event()
 
