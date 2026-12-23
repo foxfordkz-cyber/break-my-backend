@@ -105,7 +105,6 @@ Alternatives, with the reasons given in the design notes, the README and the 22 
   which address is used, and that Render gets the right default.
 - `verify_deploy.py` has a row "one address per visitor". It fails on several addresses or an
   internal one. `test_client_ip_must_be_one_public_address` tests it with the addresses from Render.
-
 - After PR #12 a missing header would still have brought the bug back silently, through
   `X-Forwarded-For`. Since [PR #14](https://github.com/foxfordkz-cyber/break-my-backend/pull/14),
   merged the same day, payments and rate limiting answer `500` instead.
