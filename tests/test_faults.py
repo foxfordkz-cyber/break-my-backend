@@ -23,7 +23,7 @@ async def test_upstream_timeout_is_504_and_opens_the_breaker(
 ) -> None:
     calls = 0
 
-    async def hangs(fail: bool) -> None:
+    async def hangs(fail: bool, *_: object) -> None:
         nonlocal calls
         calls += 1
         await asyncio.sleep(60)
@@ -44,7 +44,7 @@ async def test_slow_upstream_does_not_block_other_requests(
 ) -> None:
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def first_call_is_slow(fail: bool) -> None:
+    async def first_call_is_slow(fail: bool, *_: object) -> None:
         if not entered.is_set():
             entered.set()
             await release.wait()

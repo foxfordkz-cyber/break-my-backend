@@ -118,6 +118,34 @@ slow upstream, duplicate requests, clock skew), what the service does, and the t
 proves it. The simulated upstream is cancelled after `upstream_timeout_s` (2 s by default);
 a timeout returns `504` and counts as a breaker failure, like a `502`.
 
+## Tracing
+
+OpenTelemetry tracing is off unless `OTEL_TRACES_EXPORTER` says otherwise:
+
+| Value | Where spans go |
+| --- | --- |
+| `none` (default) | Nowhere. A no-op tracer, so production pays almost nothing. |
+| `console` | Printed as JSON to stdout. Use it in development. |
+| `otlp` | OTLP over HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://localhost:4318`), so any local collector or Jaeger works. No vendor account. |
+
+```bash
+OTEL_TRACES_EXPORTER=console uv run uvicorn chaos_api.main:app
+```
+
+Every request gets a server span named after its route template (`POST /chaos/pay`, never
+a raw path), with the status code and an error status for `5xx`. Inside it:
+
+- `upstream.call` wraps the simulated upstream behind the breaker. A failure is recorded as
+  an exception on that span. When the breaker is open there is no `upstream.call` span at
+  all, which is the fail-fast shown in a trace; the server span carries
+  `chaos.breaker.state`.
+- `payment.charge` wraps the actual charge. Twenty identical payments give twenty server
+  spans and one `payment.charge`; each server span has `chaos.idempotency.replayed`.
+- `POST /chaos/rate-limit` spans carry `chaos.rate_limit.allowed`.
+
+An incoming `traceparent` header is honoured, so a caller's trace continues into this
+service. Browsers can't send it, because CORS doesn't allow that header.
+
 ## Load test
 
 `loadtest/locustfile.py` (Locust is a dev dependency only) has three scenarios: ten
