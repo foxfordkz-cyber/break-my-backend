@@ -61,7 +61,7 @@ def test_all_checks_pass_against_the_real_app(
 ) -> None:
     assert load_script().main([server, "--timeout", "10"]) == 0
     out = capsys.readouterr().out
-    assert out.count("PASS") == 6
+    assert out.count("PASS") == 7
     assert "FAIL" not in out
 
 
@@ -77,7 +77,7 @@ def test_skip_sse_still_runs_every_other_check(
 ) -> None:
     assert load_script().main([server, "--timeout", "10", "--skip-sse"]) == 0
     out = capsys.readouterr().out
-    assert out.count("PASS") == 5
+    assert out.count("PASS") == 6
     assert "SSE" not in out
     assert "FAIL" not in out
 
@@ -320,12 +320,32 @@ def test_full_run_with_skip_sse_still_sends_the_same_requests(stub: Stub) -> Non
     assert load_script().main([stub.url, "--timeout", "2", "--skip-sse"]) == 1
     assert stub.seen == (
         [("GET", "/health")]
-        + [("POST", "/chaos/rate-limit")] * 21  # headers row, then 20 tries for a 429
+        + [("POST", "/chaos/rate-limit")] * 22  # address row, headers row, 20 tries for a 429
         + [("POST", "/chaos/pay")] * 3  # first, replay, other amount
     )
+
+
+@pytest.mark.parametrize(
+    ("base", "answers", "ok"),
+    [
+        ("https://api.example", ["203.0.114.7"] * 4, True),
+        ("https://api.example", ["10.25.36.213", "10.29.87.5"] * 2, False),  # Render, 2026-12-23
+        ("https://api.example", ["10.25.36.213"] * 4, False),  # steady, but shared by everyone
+        ("https://api.example", ["203.0.114.7", "203.0.114.8"] * 2, False),
+        ("http://127.0.0.1:8000", ["127.0.0.1"] * 4, True),
+    ],
+)
+def test_client_ip_must_be_one_public_address(base: str, answers: list[str], ok: bool) -> None:
+    script = load_script()
+    api = script.Api(base, 1)
+    replies = iter(answers)
+    api.call = lambda *args, **kwargs: (200, {}, {"client_ip": next(replies)})
+    passed, detail = script.check_client_ip(api)
+    assert passed is ok
+    assert not any(ip in detail for ip in answers)
 
 
 def test_full_run_still_opens_streams(stub: Stub) -> None:
     assert load_script().main([stub.url, "--timeout", "2", "--max-streams", "2"]) == 1
     assert stub.seen[-3:] == [("GET", "/chaos/metrics/stream")] * 3
-    assert len(stub.seen) == 25 + 3
+    assert len(stub.seen) == 26 + 3

@@ -78,7 +78,8 @@ needs no Redis and no trace collector, and loads neither client library.
 | `REDIS_PREFIX` | `bmb:` | Instances that share a prefix share state. |
 | `OTEL_TRACES_EXPORTER` | `none` | `none`, `console` or `otlp`, see "Tracing". Anything else stops startup. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318` | Used only with `OTEL_TRACES_EXPORTER=otlp`. |
-| `TRUST_PROXY` | off | `1` reads the client IP from `X-Forwarded-For`, see "Deploy". |
+| `CLIENT_IP_HEADER` | off, `CF-Connecting-IP` on Render | Header that holds the visitor's address, see "Client IP on Render". |
+| `TRUST_PROXY` | off | `1` reads the client IP from the end of `X-Forwarded-For` when there is no such header. |
 | `DEBUG_CLIENT_IP` | off | `1` adds `GET /debug/client-ip`, see "Client IP on Render". |
 
 ## State backends
@@ -251,32 +252,25 @@ tracing and Redis changes.
 idle, and the first request after that waits for a cold start, roughly 30–50 s. A client
 should treat a slow first response as "waking up", not as an error.
 
-Set `TRUST_PROXY=1` only behind a proxy that appends the client address to
-`X-Forwarded-For`. `render.yaml` sets it, but see "Client IP on Render" below.
-
 ### Client IP on Render
 
-Check this once after deploying, then turn the check off:
+Rate limits and idempotency keys are kept per visitor, so the app has to know who is asking.
+On Render the last `X-Forwarded-For` entry is not the visitor. On 2026-12-23 it was an
+internal `10.x` address that changed between requests: visitors shared rate-limit buckets,
+and copies of one payment that arrived through different hops were charged more than once.
 
-1. In the Render dashboard, add the environment variable `DEBUG_CLIENT_IP=1` to the
-   service and let it redeploy.
-2. From your own machine, call it once plainly and once with a forged header:
+When Render's own `RENDER` variable is set, the app reads `CF-Connecting-IP` instead.
+Cloudflare, which is in front of every Render service, sets it, and answers `403` to a request
+that already carries it. The app falls back to `X-Forwarded-For` if the header is missing.
 
-   ```bash
-   API=https://your-service.onrender.com
-   curl -s $API/debug/client-ip
-   curl -s -H 'X-Forwarded-For: 1.2.3.4' $API/debug/client-ip
-   ```
+Behind another proxy, choose one of these:
 
-   The answer has `x_forwarded_for` (the raw header the app received), `peer` (the TCP
-   address, which is Render's proxy), `client_ip` (what the rate limiter and idempotency
-   store would use) and `trust_proxy`.
-3. Both calls must show your own public address as `client_ip`. In the second call
-   `x_forwarded_for` should read `1.2.3.4, <your address>`. If `client_ip` is `1.2.3.4`,
-   the last entry can be forged on Render and `client_ip()` must change before the limits
-   below can be trusted.
-4. Remove `DEBUG_CLIENT_IP`, let it redeploy, and check that `/debug/client-ip` is `404`.
-   Then update the "Client IP on Render" item under "Limits" with what you saw.
+- `CLIENT_IP_HEADER=X-Real-IP` if the proxy always overwrites that header.
+- `TRUST_PROXY=1` if the proxy appends the client address to `X-Forwarded-For`.
+
+After every deploy the "one address per visitor" row of `verify_deploy.py` checks the result.
+If it fails, set `DEBUG_CLIENT_IP=1` for a moment and compare the fields of
+`/debug/client-ip` with your own public address.
 
 ### Verify a deploy
 
@@ -290,8 +284,9 @@ python scripts/verify_deploy.py https://your-service.onrender.com
 ```text
 check                         result  detail
 GET /health                   PASS    200 {'status': 'ok'}
-rate-limit headers            PASS    200, X-RateLimit-Remaining: 4
-rate-limit 429 + Retry-After  PASS    429 after 5 requests, Retry-After: 1
+one address per visitor       PASS    1 internal address(es) in 4 requests
+rate-limit headers            PASS    200, X-RateLimit-Remaining: 0
+rate-limit 429 + Retry-After  PASS    429 after 1 requests, Retry-After: 1
 idempotent replay             PASS    201 then 200, Idempotent-Replayed: true, same payment_id: True
 409 on key reuse              PASS    same key, other amount: 409
 SSE stream cap                PASS    503 on stream 21, Retry-After: 60
@@ -365,13 +360,8 @@ GET /health  PASS    200 {'status': 'ok'}
 - **Idempotency under a flood.** Because of the per-IP cap, one client can't evict anyone
   else's record. Pushing out records early needs more than 200 IPs that each hold
   50 live keys. Many people behind one NAT share those 50 keys.
-- **Client IP on Render (not verified yet).** `client_ip()` takes the last
-  `X-Forwarded-For` entry. That is right only if Render's edge appends the real client
-  address last, which has not been checked on a real deploy. Check it with
-  `/debug/client-ip` as described under "Deploy". If the mapping
-  is wrong, visitors share rate-limit buckets and idempotency scopes, so a visitor who
-  reuses someone else's `Idempotency-Key` (for example the `demo-key-1` from this README)
-  would get that person's stored payment back.
+- **Client IP.** The limits are only as good as the address behind them; see "Client IP on
+  Render". Everyone behind one NAT counts as one visitor.
 - **Streams are not capped per IP.** One client can open all 20 SSE slots. Each slot
   frees itself after 60 s, but a client that keeps reconnecting can keep them busy. The
   fix would be a small per-IP stream limit; it isn't added because a blocked stream is

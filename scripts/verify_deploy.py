@@ -13,9 +13,11 @@ redirects are not followed, nothing under /chaos is touched and nothing is store
 """
 
 import argparse
+import ipaddress
 import json
 import math
 import sys
+import time
 import uuid
 from collections.abc import Callable
 from http.client import HTTPResponse
@@ -66,6 +68,25 @@ class Api:
 def check_health(api: Api) -> Result:
     status, _, body = api.call("GET", "/health")
     return status == 200 and body == {"status": "ok"}, f"{status} {body}"
+
+
+def check_client_ip(api: Api, tries: int = 4) -> Result:
+    """Limits and idempotency keys are kept per address, so it must be yours and stay the same.
+
+    The addresses themselves are not printed: one of them may be your own.
+    """
+    seen = set()
+    for _ in range(tries):
+        status, headers, body = api.call("POST", "/chaos/rate-limit")
+        if status == 429:  # an earlier run emptied the bucket
+            time.sleep(int(headers["retry-after"]))
+            _, _, body = api.call("POST", "/chaos/rate-limit")
+        seen.add(body["client_ip"])
+    local = urlsplit(api.base).hostname in {"127.0.0.1", "localhost", "::1"}
+    internal = [ip for ip in seen if not ipaddress.ip_address(ip).is_global]
+    ok = len(seen) == 1 and (local or not internal)
+    kind = "internal" if internal else "public"
+    return ok, f"{len(seen)} {kind} address(es) in {tries} requests"
 
 
 def check_rate_limit_headers(api: Api) -> Result:
@@ -215,6 +236,7 @@ def run(api: Api, max_streams: int, skip_sse: bool) -> list[tuple[str, Result]]:
 
     rows = [
         ("GET /health", safe(lambda: check_health(api))),
+        ("one address per visitor", safe(lambda: check_client_ip(api))),
         ("rate-limit headers", safe(lambda: check_rate_limit_headers(api))),
         ("rate-limit 429 + Retry-After", safe(lambda: check_rate_limit_429(api))),
     ]

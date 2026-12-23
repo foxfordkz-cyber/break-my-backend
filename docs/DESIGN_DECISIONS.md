@@ -166,9 +166,11 @@ region's monitoring keeps working when the link between regions doesn't.
 ## `GET /debug/client-ip`
 
 **Decision.** Off unless `DEBUG_CLIENT_IP=1`. Rate limiting and idempotency both depend on
-which `X-Forwarded-For` entry is the real client, and that depends on the proxy in front.
-Instead of assuming how Render's proxy behaves, the endpoint lets you check it once after a
-deploy and then turn it off.
+which address is the real client, and that depends on the proxy in front. The first deploy
+assumed that Render appends the client to `X-Forwarded-For`. It appends an internal address
+that changes between requests, so one payment could be charged twice. The app now reads
+`CF-Connecting-IP` on Render, and `verify_deploy.py` fails when one visitor shows up under
+several addresses or an internal one. The endpoint stays for finding out why.
 
 **Rejected: trusting the first `X-Forwarded-For` entry.** The client writes it, so anyone
 could pick their own rate-limit bucket and idempotency scope.
