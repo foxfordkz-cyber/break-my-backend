@@ -140,7 +140,10 @@ def health_url(base_url: str) -> str:
 
     The messages never echo the URL: it may carry credentials or a token.
     """
-    parts = urlsplit(base_url)
+    try:
+        parts = urlsplit(base_url)
+    except ValueError:  # its message can quote the host part, credentials included
+        raise ValueError("base_url is not a valid URL") from None
     if parts.scheme not in ("http", "https"):
         raise ValueError("base_url must start with http:// or https://")
     if not parts.hostname:

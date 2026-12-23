@@ -299,6 +299,8 @@ def test_health_only_reports_an_unreachable_server(
         (["--health-only", f"http://admin:{SECRET}@127.0.0.1:1"], "credentials"),
         (["--health-only", f"http://127.0.0.1:1/?token={SECRET}"], "query or fragment"),
         (["--health-only", "http://127.0.0.1:99999"], "invalid port"),
+        # urlsplit's own message for this one quotes the host part, password included.
+        (["--health-only", f"http://admin:{SECRET}@exa\u2100mple.com"], "not a valid URL"),
     ],
 )
 def test_health_only_rejects_bad_arguments_before_any_request(
