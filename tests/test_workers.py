@@ -66,7 +66,12 @@ def server(backend: str, tmp_path: Path) -> Iterator[str]:
         yield base
         assert "Traceback" not in log.read_text(), log.read_text()
     finally:
-        proc.terminate()
+        if sys.platform == "win32":
+            # terminate() ends only the parent here, and its two workers would run forever.
+            tree = ["taskkill", "/F", "/T", "/PID", str(proc.pid)]
+            subprocess.run(tree, capture_output=True, check=True)
+        else:
+            proc.terminate()
         proc.wait(10)
         if backend == "redis":
             with SyncRedis.from_url(REDIS_URL) as redis:
