@@ -79,7 +79,7 @@ needs no Redis and no trace collector, and loads neither client library.
 | `OTEL_TRACES_EXPORTER` | `none` | `none`, `console` or `otlp`, see "Tracing". Anything else stops startup. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318` | Used only with `OTEL_TRACES_EXPORTER=otlp`. |
 | `CLIENT_IP_HEADER` | off, `CF-Connecting-IP` on Render | Header that holds the visitor's address, see "Client IP on Render". |
-| `TRUST_PROXY` | off | `1` reads the client IP from the end of `X-Forwarded-For` when there is no such header. |
+| `TRUST_PROXY` | off | `1` reads the client IP from the end of `X-Forwarded-For` when `CLIENT_IP_HEADER` is off. |
 | `DEBUG_CLIENT_IP` | off | `1` adds `GET /debug/client-ip`, see "Client IP on Render". |
 
 ## State backends
@@ -261,7 +261,8 @@ and copies of one payment that arrived through different hops were charged more 
 
 When Render's own `RENDER` variable is set, the app reads `CF-Connecting-IP` instead.
 Cloudflare, which is in front of every Render service, sets it, and answers `403` to a request
-that already carries it. The app falls back to `X-Forwarded-For` if the header is missing.
+that already carries it. If the header is missing, `/chaos/pay` and `/chaos/rate-limit`
+answer `500` instead of guessing: a wrong guess would charge one payment twice.
 
 Behind another proxy, choose one of these:
 
