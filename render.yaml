@@ -6,6 +6,3 @@ services:
     plan: free            # sleeps when idle; the next request waits for a cold start
     healthCheckPath: /health
     autoDeploy: true
-    envVars:
-      - key: TRUST_PROXY  # Render's proxy sets X-Forwarded-For; read the client IP from it
-        value: "1"

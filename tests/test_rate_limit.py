@@ -55,7 +55,7 @@ async def test_client_ip_header_wins_over_forwarded_for(make_app: Callable[..., 
         r = await c.post("/chaos/rate-limit", headers={**forwarded, "CF-Connecting-IP": "9.9.9.9"})
         assert r.json()["client_ip"] == "9.9.9.9"
         r = await c.post("/chaos/rate-limit", headers=forwarded)
-        assert r.json()["client_ip"] == "10.25.36.213"  # header missing: as before
+        assert r.status_code == 500  # header missing: an error, not the proxy's own address
 
 
 def test_render_uses_the_cloudflare_header(monkeypatch: pytest.MonkeyPatch) -> None:

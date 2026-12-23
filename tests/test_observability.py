@@ -127,6 +127,17 @@ async def test_debug_client_ip_is_off_by_default(client: httpx.AsyncClient) -> N
     assert (await client.get("/debug/client-ip")).status_code == 404
 
 
+async def test_debug_client_ip_still_answers_when_the_header_is_missing(
+    make_app: Callable[..., FastAPI],
+) -> None:
+    app = make_app(debug_client_ip=True, trust_proxy=True, client_ip_header="CF-Connecting-IP")
+    async with client_for(app) as c:
+        r = await c.get("/debug/client-ip", headers={"X-Forwarded-For": "9.9.9.9, 10.25.36.213"})
+    assert r.status_code == 200
+    assert r.json()["client_ip"] is None
+    assert r.json()["x_forwarded_for"] == "9.9.9.9, 10.25.36.213"
+
+
 @pytest.mark.parametrize(("trust_proxy", "used"), [(False, "203.0.113.7"), (True, "9.9.9.9")])
 async def test_debug_client_ip_shows_what_the_app_would_use(
     make_app: Callable[..., FastAPI], trust_proxy: bool, used: str

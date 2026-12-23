@@ -176,6 +176,11 @@ several addresses or an internal one. The endpoint stays for finding out why.
 **Rejected: trusting the first `X-Forwarded-For` entry.** The client writes it, so anyone
 could pick their own rate-limit bucket and idempotency scope.
 
+**Rejected: falling back to `X-Forwarded-For` when the visitor header is missing.** On Render
+that is the changing internal address again, and nothing would show it: a double charge is two
+normal `201`s. Payments and rate limiting answer `500` instead, for the same reason there is no
+fallback from Redis to memory.
+
 **At 10×.** Not relevant; it is off in normal running.
 
 **Multi-region.** Each region's proxy chain has to be checked the same way, because a

@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any
 
-from fastapi import FastAPI, Header, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from opentelemetry import trace
@@ -168,8 +168,12 @@ def open_catalog() -> sqlite3.Connection:
 
 
 def client_ip(request: Request, s: Settings) -> str:
-    if s.client_ip_header and (address := request.headers.get(s.client_ip_header)):
-        return address
+    if s.client_ip_header:
+        if address := request.headers.get(s.client_ip_header):
+            return address
+        # Any other address here can be the proxy's own and change between requests, which would
+        # charge one payment more than once. An error is visible; a double charge is not.
+        raise HTTPException(500, f"No {s.client_ip_header} header from the proxy")
     if s.trust_proxy and (forwarded := request.headers.get("x-forwarded-for")):
         # The proxy appends the address it saw, so the last entry can't be forged.
         return forwarded.split(",")[-1].strip()
@@ -297,10 +301,14 @@ def create_app(
 
         @app.get("/debug/client-ip")
         async def debug_client_ip(request: Request) -> dict[str, str | bool | None]:
+            try:
+                used = client_ip(request, s)
+            except HTTPException:
+                used = None  # still show the rest: this endpoint is for finding out why
             return {
                 "x_forwarded_for": request.headers.get("x-forwarded-for"),
                 "peer": request.client.host if request.client else None,
-                "client_ip": client_ip(request, s),
+                "client_ip": used,
                 "trust_proxy": s.trust_proxy,
             }
 
