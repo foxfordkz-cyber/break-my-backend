@@ -6,28 +6,28 @@ http://localhost:4318). No vendor account is involved in any of them.
 """
 
 from opentelemetry import trace
-from opentelemetry.propagate import extract
-from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import (
-    BatchSpanProcessor,
-    ConsoleSpanExporter,
-    SimpleSpanProcessor,
-)
 from opentelemetry.trace import SpanKind, Status, StatusCode
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
-
-SERVICE = Resource.create({"service.name": "break-my-backend"})
 
 
 def make_tracer_provider(exporter: str) -> trace.TracerProvider:
     if exporter == "none":
         return trace.NoOpTracerProvider()
-    provider = TracerProvider(resource=SERVICE)
+    # Imported here so the default path never loads the SDK.
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import (
+        BatchSpanProcessor,
+        ConsoleSpanExporter,
+        SimpleSpanProcessor,
+    )
+
+    provider = TracerProvider(resource=Resource.create({"service.name": "break-my-backend"}))
     if exporter == "console":
         provider.add_span_processor(SimpleSpanProcessor(ConsoleSpanExporter()))
     elif exporter == "otlp":
-        # Imported here so the default path never loads the exporter and its HTTP client.
+        # Imported only here: it also loads protobuf and an HTTP client.
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
         provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
@@ -42,16 +42,20 @@ class TraceRequests:
     def __init__(self, app: ASGIApp, tracer: trace.Tracer) -> None:
         self.app = app
         self.tracer = tracer
+        self.propagator = TraceContextTextMapPropagator()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         method = scope["method"]
-        # A caller that sends `traceparent` gets this request inside its own trace.
-        carrier = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope["headers"]}
+        # A caller that sends `traceparent` gets this request inside its own trace. `baggage`
+        # and `tracestate` are not read: OpenTelemetry logs malformed entries of both, so a
+        # visitor could fill the log with text of their choice.
+        parent = dict(scope["headers"]).get(b"traceparent", b"").decode("latin-1")
+        context = self.propagator.extract({"traceparent": parent})
         with self.tracer.start_as_current_span(
-            method, context=extract(carrier), kind=SpanKind.SERVER
+            method, context=context, kind=SpanKind.SERVER
         ) as span:
             span.set_attribute("http.request.method", method)
 

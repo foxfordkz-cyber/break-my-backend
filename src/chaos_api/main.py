@@ -11,26 +11,26 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import FastAPI, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
 from prometheus_client import CONTENT_TYPE_PLAIN_0_0_4, generate_latest
 from pydantic import BaseModel, ConfigDict, Field
-from redis.asyncio import BlockingConnectionPool, Redis
 from starlette.types import Receive, Scope, Send
 
 from .breaker import CircuitBreaker, CircuitOpen
 from .idempotency import IdempotencyStore, KeyReused, TooManyKeys
 from .observability import Metrics, Observe
 from .ratelimit import RateLimiter
-from .redis_state import RedisCircuitBreaker, RedisIdempotencyStore, RedisRateLimiter
 from .security import Guard
 from .state import Breaker, Limiter, Store
 from .tracing import TraceRequests, make_tracer_provider
+
+if TYPE_CHECKING:
+    from redis.asyncio import Redis
 
 PORTFOLIO_ORIGIN = "https://foxfordkz-cyber.github.io"
 LOCALHOST_ORIGIN = r"http://localhost(:\d+)?"  # Starlette full-matches this regex
@@ -185,10 +185,20 @@ def memory_state(s: Settings, clock: Callable[[], float]) -> tuple[Limiter, Brea
 
 
 def redis_state(
-    s: Settings, clock: Callable[[], float], redis: Redis
-) -> tuple[Limiter, Breaker, Store]:
-    p = s.redis_prefix
-    return (
+    s: Settings, clock: Callable[[], float]
+) -> tuple["Redis", tuple[Limiter, Breaker, Store]]:
+    # Imported here so the default path never loads redis-py.
+    from redis.asyncio import BlockingConnectionPool, Redis
+
+    from .redis_state import RedisCircuitBreaker, RedisIdempotencyStore, RedisRateLimiter
+
+    # A full pool waits for a free connection instead of failing the request;
+    # redis-py's default pool raises once 100 connections are in use.
+    pool = BlockingConnectionPool.from_url(
+        s.redis_url, max_connections=50, timeout=5, decode_responses=True
+    )
+    redis, p = Redis(connection_pool=pool), s.redis_prefix
+    return redis, (
         RedisRateLimiter(redis, p, s.rate_capacity, s.rate_refill_per_s, s.max_rate_keys, clock),
         RedisCircuitBreaker(redis, p, s.breaker_failure_threshold, s.breaker_cooldown_s, clock),
         RedisIdempotencyStore(
@@ -218,13 +228,7 @@ def create_app(
     elif s.state_backend == "redis":
         # Times are shared between processes and hosts, so they must be wall-clock time.
         clock = clock or time.time
-        # A full pool waits for a free connection instead of failing the request;
-        # redis-py's default pool raises once 100 connections are in use.
-        pool = BlockingConnectionPool.from_url(
-            s.redis_url, max_connections=50, timeout=5, decode_responses=True
-        )
-        redis = Redis(connection_pool=pool)
-        limiter, breaker, payments = redis_state(s, clock, redis)
+        redis, (limiter, breaker, payments) = redis_state(s, clock)
     else:
         raise ValueError(f"STATE_BACKEND must be memory or redis, not {s.state_backend!r}")
     chaos = Chaos(s, clock, limiter, breaker, payments, open_catalog())
@@ -232,8 +236,9 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         yield
-        if isinstance(provider, TracerProvider):
-            provider.shutdown()  # sends the spans still waiting in the batch
+        shutdown = getattr(provider, "shutdown", None)  # only the SDK's provider has one
+        if shutdown is not None:
+            shutdown()  # sends the spans still waiting in the batch
         if redis is not None:
             await redis.aclose()
 
@@ -255,7 +260,8 @@ def create_app(
             "X-Request-ID",
         ],
     )
-    app.add_middleware(TraceRequests, tracer=tracer)
+    if not isinstance(provider, trace.NoOpTracerProvider):
+        app.add_middleware(TraceRequests, tracer=tracer)
     app.add_middleware(Observe, metrics=chaos.metrics)  # added last, so it wraps CORS too
 
     # Every handler is `async def` on purpose: they run on the event loop thread, so the

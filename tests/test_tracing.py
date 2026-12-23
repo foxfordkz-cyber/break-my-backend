@@ -1,4 +1,8 @@
 import asyncio
+import logging
+import os
+import subprocess
+import sys
 from collections.abc import AsyncIterator, Callable
 
 import httpx
@@ -119,6 +123,33 @@ async def test_incoming_traceparent_is_continued(
     (span,) = named(spans, "POST /chaos/rate-limit")
     assert span.context is not None
     assert format(span.context.trace_id, "032x") == trace_id
+
+
+@pytest.mark.parametrize("tracing_on", [False, True])
+async def test_trace_headers_cannot_write_into_the_log(
+    make_app: Callable[..., FastAPI], caplog: pytest.LogCaptureFixture, tracing_on: bool
+) -> None:
+    # OpenTelemetry logs every malformed `baggage` entry and the first bad `tracestate` one.
+    headers = {
+        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "tracestate": "visitor text",
+        "baggage": ",".join(["visitor text;x"] * 100),
+    }
+    app = make_app(tracer_provider=TracerProvider() if tracing_on else None)
+    async with client_for(app) as c:
+        assert (await c.get("/health", headers=headers)).status_code == 200
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_default_app_loads_neither_redis_nor_the_tracing_sdk() -> None:
+    chosen = ("STATE_BACKEND", "OTEL_TRACES_EXPORTER")
+    env = {k: v for k, v in os.environ.items() if k not in chosen}
+    code = (
+        "import sys, chaos_api.main; "
+        "print([m for m in ('redis', 'opentelemetry.sdk', 'google.protobuf') if m in sys.modules])"
+    )
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert out.stdout.strip() == "[]", out.stderr
 
 
 async def test_tracing_is_off_by_default() -> None:
