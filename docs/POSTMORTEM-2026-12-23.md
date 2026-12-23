@@ -106,15 +106,16 @@ Alternatives, with the reasons given in the design notes, the README and the 22 
 - `verify_deploy.py` has a row "one address per visitor". It fails on several addresses or an
   internal one. `test_client_ip_must_be_one_public_address` tests it with the addresses from Render.
 
+- After PR #12 a missing header would still have brought the bug back silently, through
+  `X-Forwarded-For`. Since [PR #14](https://github.com/foxfordkz-cyber/break-my-backend/pull/14),
+  merged the same day, payments and rate limiting answer `500` instead.
+
 The tests replay what Render sent in December 2026. Only the deploy check can notice a change there.
 
 ## Still open
 
 - **The deploy check runs only by hand.** Render deploys every merge to `main`, and nothing starts
   `verify_deploy.py` afterwards. It also sends no forged address; that was tried by hand for PR #12.
-- **A missing header brings the bug back silently.** The app then falls back to `X-Forwarded-For`.
-  [PR #14](https://github.com/foxfordkz-cyber/break-my-backend/pull/14), open at the time of writing,
-  answers `500` instead.
 - **An address is not an identity.** A retry after moving from Wi-Fi to mobile data is charged again.
   Fixing that needs an account or a client token, which this demo does not have.
 - **No alert would fire.** Nothing scrapes the live service, and [SLO 3](SLO.md) counts every `201` as
