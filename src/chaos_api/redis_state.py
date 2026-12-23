@@ -14,6 +14,8 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from redis.asyncio import Redis
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from .breaker import CircuitOpen, State
 from .idempotency import KeyReused, TooManyKeys
@@ -239,6 +241,7 @@ class RedisIdempotencyStore:
         clock: Callable[[], float],
         lease_s: float = 30.0,
         poll_s: float = 0.01,
+        save_waits_s: tuple[float, ...] = (0.1, 0.5, 1.0),
     ) -> None:
         self._redis, self._prefix, self._clock = redis, prefix, clock
         self._ttl_s, self._max_keys, self._max_keys_per_client = (
@@ -247,6 +250,7 @@ class RedisIdempotencyStore:
             max_keys_per_client,
         )
         self._lease_ms, self._poll_s = int(lease_s * 1000), poll_s
+        self._save_waits_s, self._save_limit_s = save_waits_s, lease_s / 3
         self._claim = redis.register_script(CLAIM)
         self._complete = redis.register_script(COMPLETE)
         self._abort = redis.register_script(ABORT)
@@ -294,11 +298,10 @@ class RedisIdempotencyStore:
             # Nothing is stored, so a retry runs again. Shielded: this also runs on cancel.
             await asyncio.shield(self._abort(args=[self._prefix, member, owner]))
             raise
-        ttl_ms = math.ceil(self._ttl_s * 1000)
-        await self._complete(
-            args=[
+        await self._save(
+            [
                 _t(self._clock()),
-                ttl_ms,
+                math.ceil(self._ttl_s * 1000),
                 owner,
                 self._max_keys,
                 self._prefix,
@@ -308,6 +311,21 @@ class RedisIdempotencyStore:
             ]
         )
         return body, False
+
+    async def _save(self, args: list[str | int]) -> None:
+        """Store a finished charge. The money has moved, so a lost connection is retried.
+
+        Repeating COMPLETE is safe: once it has run, the record has no owner and a second
+        run changes nothing. All tries together end well inside the lease.
+        """
+        async with asyncio.timeout(self._save_limit_s):
+            for wait in self._save_waits_s:
+                try:
+                    await self._complete(args=args)
+                    return
+                except (RedisConnectionError, RedisTimeoutError):
+                    await asyncio.sleep(wait)
+            await self._complete(args=args)  # the last try reports the error
 
 
 class RedisCircuitBreaker:
