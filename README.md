@@ -2,7 +2,7 @@
 
 A small FastAPI service built to be attacked. Each `/chaos/*` endpoint is one real
 defence you can hit from a terminal and watch fail safely: real status codes, real
-headers, state that lives in the process.
+headers, and state that lives in the process unless you choose Redis.
 
 | Endpoint | What it proves |
 | --- | --- |
@@ -17,24 +17,10 @@ headers, state that lives in the process.
 
 CORS allows only `https://foxfordkz-cyber.github.io` and `http://localhost` on any port.
 
-## Security headers and input limits
-
-One ASGI middleware (`src/chaos_api/security.py`) sits inside CORS, so a browser can still
-read its rejections:
-
-- **Body size.** A body over 8 KiB is `413`. It is checked against `Content-Length` first
-  and then counted as it arrives, so a chunked upload with no length is capped too. The
-  largest real body is under 200 bytes.
-- **Content type.** `POST /chaos/upstream`, `/chaos/pay` and `/chaos/query` take only
-  `application/json` (a `charset` parameter is fine). Anything else, or no `Content-Type`
-  at all, is `415`; before this it was a `422` from validation. `POST /chaos/rate-limit`
-  takes no body and still accepts an empty `POST`.
-- **Headers on every response.** `X-Content-Type-Options: nosniff`,
-  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
-  `Strict-Transport-Security: max-age=31536000`, and
-  `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, except on `/docs`
-  and `/redoc`, which load Swagger UI and ReDoc from a CDN. `Cache-Control: no-store` is
-  added unless the route set its own, so the SSE stream keeps `no-cache`.
+Read next: [design decisions](docs/DESIGN_DECISIONS.md), one section per endpoint with the
+rejected alternative and what breaks at 10× load; the
+[fault-injection matrix](docs/FAULTS.md); [proposed SLOs](docs/SLO.md); and the
+[load test](docs/LOADTEST.md).
 
 ## Try it
 
@@ -80,16 +66,20 @@ uv run ruff check . && uv run mypy src tests scripts && uv run pytest
 
 `loadtest/` is linted by ruff but not type-checked: gevent ships no type hints.
 
-Tests use `httpx.AsyncClient` over `ASGITransport` and a fake clock, so time-based
-behaviour (refill, cooldown, TTL) is checked without sleeping.
+## Configuration
 
-With `REDIS_URL` set, every test that touches state runs twice, once per backend; without
-it the Redis half is skipped. CI runs both against a Redis service container.
+Everything is an environment variable, and every one is optional. With none set, the app
+needs no Redis and no trace collector.
 
-```bash
-docker run -d -p 6379:6379 redis:7-alpine
-REDIS_URL=redis://localhost:6379/0 uv run pytest
-```
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `STATE_BACKEND` | `memory` | `memory` or `redis`, see "State backends". Anything else stops startup. |
+| `REDIS_URL` | `redis://localhost:6379/0` | Used only with `STATE_BACKEND=redis`. |
+| `REDIS_PREFIX` | `bmb:` | Instances that share a prefix share state. |
+| `OTEL_TRACES_EXPORTER` | `none` | `none`, `console` or `otlp`, see "Tracing". Anything else stops startup. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318` | Used only with `OTEL_TRACES_EXPORTER=otlp`. |
+| `TRUST_PROXY` | off | `1` reads the client IP from `X-Forwarded-For`, see "Deploy". |
+| `DEBUG_CLIENT_IP` | off | `1` adds `GET /debug/client-ip`, see "Client IP on Render". |
 
 ## State backends
 
@@ -101,9 +91,6 @@ REDIS_URL=redis://localhost:6379/0 uv run pytest
 | Idempotency | dict + `asyncio.Lock` per key | Lua: `SET NX` claims the key, a per-client sorted set enforces the 50-key cap, others poll until the result is stored |
 | Breaker | object + `asyncio.Lock` | a hash and a transition list, changed only inside Lua scripts |
 | Workers | exactly 1 | any number, on any number of hosts |
-
-Redis settings: `REDIS_URL` (default `redis://localhost:6379/0`) and `REDIS_PREFIX`
-(default `bmb:`; instances that share a prefix share state).
 
 **Why the memory backend needs one worker.** `uvicorn --workers 2` starts two processes,
 and each gets its own dicts and its own locks. Two copies of the same payment that land
@@ -119,6 +106,25 @@ time (`time.time()`), because a monotonic clock means nothing in another process
 instances must keep their clocks in sync with NTP. A pending payment claim is a 30 s lease:
 if a worker dies mid-charge, the key is free again after 30 s. Lua scripts build key names
 from the prefix, which needs a single Redis node, not Redis Cluster.
+
+## Security headers and input limits
+
+One ASGI middleware (`src/chaos_api/security.py`) sits inside CORS, so a browser can still
+read its rejections:
+
+- **Body size.** A body over 8 KiB is `413`. It is checked against `Content-Length` first
+  and then counted as it arrives, so a chunked upload with no length is capped too. The
+  largest real body is under 200 bytes.
+- **Content type.** `POST /chaos/upstream`, `/chaos/pay` and `/chaos/query` take only
+  `application/json` (a `charset` parameter is fine). Anything else, or no `Content-Type`
+  at all, is `415`; before this it was a `422` from validation. `POST /chaos/rate-limit`
+  takes no body and still accepts an empty `POST`.
+- **Headers on every response.** `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
+  `Strict-Transport-Security: max-age=31536000`, and
+  `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, except on `/docs`
+  and `/redoc`, which load Swagger UI and ReDoc from a CDN. `Cache-Control: no-store` is
+  added unless the route set its own, so the SSE stream keeps `no-cache`.
 
 ## Observability
 
@@ -148,42 +154,13 @@ A valid incoming `X-Request-ID` (1–64 letters, digits, `.`, `_` or `-`) is kep
 else is replaced with a new id. Either way it comes back in the `X-Request-ID` response
 header. The Dockerfile runs uvicorn with `--no-access-log`, so this is the only access line.
 
-## Fault-injection matrix
-
-[docs/FAULTS.md](docs/FAULTS.md) lists each injected fault (upstream timeouts and errors,
-slow upstream, duplicate requests, clock skew), what the service does, and the test that
-proves it. The simulated upstream is cancelled after `upstream_timeout_s` (2 s by default);
-a timeout returns `504` and counts as a breaker failure, like a `502`.
-
-### SSE slots come back
-
-The stream cap is only useful if a slot is returned when a stream ends, however it ends.
-`tests/test_stream_lifecycle.py` checks that on a real uvicorn server on `127.0.0.1` with
-one slot and a fake clock: a single stream holds the slot and `chaos_active_streams` reads
-`1`; after a TCP reset or a normal close, before anything is read or after the first
-event, the slot is free, the gauge is `0`, no request task is left and a reconnect gets
-`200`; the 60 s TTL ends a stream with `event: bye` and frees its slot. Disconnects while a
-write is stuck, and a disconnect racing the TTL, are driven over ASGI so the order of
-events is exact. No network beyond loopback, no fixed sleeps, every wait capped at 5 s.
-
-```bash
-uv run --locked pytest -v tests/test_stream_lifecycle.py
-```
-
-These tests found a leak in the ASGI contract: if the client vanished while `send` was
-still blocked on the headers, the slot stayed taken until the TTL, and if it vanished while
-`send` was blocked on an event, until garbage collection. `SlotStreamingResponse` now frees
-the slot when the response ends, whatever the reason. The leak depends on how the server
-reports a lost client: uvicorn unblocks a stuck `send` itself, and the old code did not leak
-there when a client stopped reading, filled the write buffer and reset the connection.
-
-## Tracing
+### Tracing
 
 OpenTelemetry tracing is off unless `OTEL_TRACES_EXPORTER` says otherwise:
 
 | Value | Where spans go |
 | --- | --- |
-| `none` (default) | Nowhere. A no-op tracer, so production pays almost nothing. |
+| `none` (default) | Nowhere. The tracer is a no-op and no exporter is created. |
 | `console` | Printed as JSON to stdout. Use it in development. |
 | `otlp` | OTLP over HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://localhost:4318`), so any local collector or Jaeger works. No vendor account. |
 
@@ -205,25 +182,64 @@ a raw path), with the status code and an error status for `5xx`. Inside it:
 An incoming `traceparent` header is honoured, so a caller's trace continues into this
 service. Browsers can't send it, because CORS doesn't allow that header.
 
-## SLOs
+### SLOs
 
 [docs/SLO.md](docs/SLO.md) proposes three SLOs (`/health` availability, `/chaos/pay`
 latency and errors) with the PromQL that computes them from `/metrics`. The targets are
 proposals: nothing scrapes the deployment yet, so none of them is measured.
 
-## Design decisions
+## How it is tested
 
-[docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md) has one section per endpoint: the
-decision, the alternative rejected and why, what breaks at 10× load, and what would change
-for more than one region.
+Most tests use `httpx.AsyncClient` over `ASGITransport` and a fake clock, so time-based
+behaviour (refill, cooldown, TTL) is checked without sleeping. The stream lifecycle,
+two-worker and `verify_deploy.py` tests start a real uvicorn on loopback.
 
-## Load test
+With `REDIS_URL` set, every test that touches state runs twice, once per backend; without
+it the Redis half is skipped. CI runs both against a Redis service container.
+
+```bash
+docker run -d -p 6379:6379 redis:7-alpine
+REDIS_URL=redis://localhost:6379/0 uv run pytest
+```
+
+### Fault-injection matrix
+
+[docs/FAULTS.md](docs/FAULTS.md) lists each injected fault (upstream timeouts and errors,
+slow upstream, duplicate requests, clock skew), what the service does, and the test that
+proves it. The simulated upstream is cancelled after `upstream_timeout_s` (2 s by default);
+a timeout returns `504` and counts as a breaker failure, like a `502`.
+
+### SSE slots come back
+
+The stream cap is only useful if a slot is returned when a stream ends, however it ends.
+`tests/test_stream_lifecycle.py` checks that on a real uvicorn server on `127.0.0.1` with
+one slot and a fake clock, once per state backend: a single stream holds the slot and
+`chaos_active_streams` reads `1`; after a TCP reset or a normal close, before anything is
+read or after the first event, the slot is free, the gauge is `0`, no request task is left
+and a reconnect gets `200`; the 60 s TTL ends a stream with `event: bye` and frees its
+slot. Disconnects while a write is stuck or the state store stalls, and a disconnect racing
+the TTL, are driven over ASGI so the order of events is exact. No fixed sleeps, every wait
+capped at 5 s.
+
+```bash
+uv run --locked pytest -v tests/test_stream_lifecycle.py
+```
+
+These tests found a leak at the ASGI level: if the client vanished while `send` was
+still blocked on the headers, the slot stayed taken until the TTL, and if it vanished while
+`send` was blocked on an event, until garbage collection. `SlotStreamingResponse` now frees
+the slot when the response ends, whatever the reason. The leak depends on how the server
+reports a lost client: uvicorn unblocks a stuck `send` itself, and the old code did not leak
+there when a client stopped reading, filled the write buffer and reset the connection.
+
+### Load test
 
 `loadtest/locustfile.py` (Locust is a dev dependency only) has three scenarios: ten
 identical payments at once per key, rate-limit bursts, and a flapping breaker. Measured
 results, the exact commands and the machine are in [docs/LOADTEST.md](docs/LOADTEST.md).
 In that run 12,344 keys were each sent ten times at once and the server charged exactly
-12,344 times: 0 duplicate charges.
+12,344 times: 0 duplicate charges. That run used the in-memory backend and predates the
+tracing and Redis changes.
 
 ## Deploy
 
@@ -327,9 +343,17 @@ GET /health  PASS    200 {'status': 'ok'}
 - **One process, one worker with the default backend.** All state is in memory. Two
   workers would each have their own buckets and locks, and the idempotency guarantee
   would break (see "State backends"). `STATE_BACKEND=redis` removes that limit.
+- **With Redis chosen, Redis is a hard dependency.** While it is unreachable,
+  `/chaos/rate-limit`, `/chaos/upstream`, `/chaos/pay` and `/metrics` answer `500` and an
+  open SSE stream breaks off; `/chaos/query` and `/health` still answer `200`. There is no
+  fallback to memory; one would quietly allow double charges again.
+- **A charge must finish within its 30 s Redis lease.** The lease is not renewed, so a
+  slower charge loses its claim and a retry could charge again. The simulated charge is
+  instant; a real provider call would need a timeout below the lease, or a renewed lease.
 - **Bounded memory.** Rate-limit buckets: at most 10,000 IPs (least recently used is
   dropped). Idempotency records: at most 10,000, each kept for 1 hour, and at most 50 per
-  client IP. Breaker history: last 20 transitions. Streams: 20.
+  client IP. Breaker history: last 20 transitions. Streams: 20 per process. Redis has the
+  same caps, except that streams stay per process.
 - **Idempotency under a flood.** Because of the per-IP cap, one client can't evict anyone
   else's record. Pushing out records early needs more than 200 IPs that each hold
   50 live keys. Many people behind one NAT share those 50 keys.

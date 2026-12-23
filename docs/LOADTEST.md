@@ -112,4 +112,6 @@ one worker on this machine can serve. The load generator was not the limit.
 
 - Memory use of the server: not measured.
 - Behaviour on Render's free instance, and any real network latency: not measured.
+- The Redis backend, and the code after tracing and the async state interface were added:
+  not measured. The run above is from before both.
 - Runs longer than 60 s, and repeated runs to show variance: not measured.

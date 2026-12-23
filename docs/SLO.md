@@ -18,8 +18,11 @@ queries below exists in the real `/metrics` output.
 - The app only counts requests it answered. If the process is down, asleep (Render free
   plan) or still starting, nothing is recorded, so server-side metrics overstate
   availability. The availability SLO therefore uses an outside probe.
-- Each process has its own registry. With more than one worker or instance, `sum` over
-  them (all queries below already do).
+- Each process has its own registry, whichever state backend is used. With more than one
+  instance, `sum` over them (the SLO queries below already do). Several uvicorn workers
+  behind one port can't be scraped separately, so run one worker per instance.
+- `/metrics` reads the breaker state from the state backend. With `STATE_BACKEND=redis` and
+  Redis unreachable, the scrape itself gets a `500`, so alert on `up == 0` as well.
 - Counters reset on restart; `rate()` and `increase()` handle that.
 - `/chaos/metrics/stream` is recorded for the whole stream lifetime (up to 60 s), so it is
   left out of latency SLOs.
@@ -48,14 +51,17 @@ On the free plan this SLO mostly measures sleeping. A probe every minute is itse
 traffic, which likely keeps the instance awake, so the probe changes what it measures.
 That is unverified; check it before trusting the number.
 
+`/health` is liveness only. With `STATE_BACKEND=redis` it stays `200` while Redis is
+unreachable and payments fail, so that outage shows up in SLO 3, not here.
+
 ## SLO 2: `/chaos/pay` latency
 
 **SLI:** share of `/chaos/pay` requests that complete in 250 ms or less (a bucket boundary).
 **Proposed target:** 95% over 7 days.
 
 Context, not a baseline: in the load test (10 identical payments at once per key, one
-worker, loopback) p95 was 92 ms. Production adds network and shared CPU, and the real
-traffic is not that test.
+worker, in-memory backend, loopback) p95 was 92 ms. Production adds network and shared CPU,
+and the real traffic is not that test.
 
 ```promql
 sum(rate(http_request_duration_seconds_bucket{route="/chaos/pay", le="0.25"}[7d]))

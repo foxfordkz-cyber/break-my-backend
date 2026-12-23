@@ -4,9 +4,10 @@ Each row is a fault, what the service does about it, and the test that injects t
 and checks that behaviour. `tests/test_faults_doc.py` fails if a row has no test link or
 links to a test that doesn't exist.
 
-Faults are injected in-process: a fake clock (`tests/conftest.py`), a replaced
-`simulated_upstream`, or concurrent requests through `httpx.ASGITransport`. Nothing here
-needs a network or real sleeps longer than 10 ms.
+Most faults are injected in-process: a fake clock (`tests/conftest.py`), a replaced
+`simulated_upstream`, or concurrent requests through `httpx.ASGITransport`. The dropped SSE
+connections and the two-worker rows use a real uvicorn on loopback. With `REDIS_URL` set,
+the tests that touch state also run against that Redis.
 
 | Fault | Injected by | Expected behaviour | Test |
 | --- | --- | --- | --- |
@@ -42,5 +43,9 @@ needs a network or real sleeps longer than 10 ms.
 
 - A process crash mid-charge: in-memory state is lost with the process. With Redis the
   key's 30 s claim lease expires and a retry charges; no test kills a worker mid-charge.
+- Redis unreachable with `STATE_BACKEND=redis`: seen by hand, not tested. Stateful endpoints
+  and `/metrics` answer `500`; `/health` and `/chaos/query` answer `200`.
+- A charge slower than the 30 s claim lease: the claim expires and a retry could charge
+  again. The simulated charge is instant, so nothing here reaches it.
 - A clock that goes back and then forward again refills the bucket for the whole gap,
   but never above capacity (5 tokens).
