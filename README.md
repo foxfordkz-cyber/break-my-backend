@@ -19,8 +19,9 @@ CORS allows only `https://foxfordkz-cyber.github.io` and `http://localhost` on a
 
 Read next: [design decisions](docs/DESIGN_DECISIONS.md), one section per endpoint with the
 rejected alternative and what breaks at 10× load; the
-[fault-injection matrix](docs/FAULTS.md); [proposed SLOs](docs/SLO.md); and the
-[load test](docs/LOADTEST.md).
+[fault-injection matrix](docs/FAULTS.md); [proposed SLOs](docs/SLO.md); the
+[load test](docs/LOADTEST.md); and a [postmortem](docs/POSTMORTEM-2026-12-23.md) of a double
+charge on the live demo.
 
 ## Try it
 
