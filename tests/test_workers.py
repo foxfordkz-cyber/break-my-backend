@@ -58,8 +58,10 @@ def server(backend: str, tmp_path: Path) -> Iterator[str]:
         else:
             pytest.fail("uvicorn did not start")
         # Both workers log their startup; wait for the second one.
+        deadline = time.monotonic() + 30
         while log.read_text().count("Application startup complete") < 2:
             assert proc.poll() is None, log.read_text()
+            assert time.monotonic() < deadline, f"no second worker: {log.read_text()}"
             time.sleep(0.1)
         yield base
         assert "Traceback" not in log.read_text(), log.read_text()
