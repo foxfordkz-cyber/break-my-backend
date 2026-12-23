@@ -189,6 +189,12 @@ service. Browsers can't send it, because CORS doesn't allow that header.
 latency and errors) with the PromQL that computes them from `/metrics`. The targets are
 proposals: nothing scrapes the deployment yet, so none of them is measured.
 
+## Design decisions
+
+[docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md) has one section per endpoint: the
+decision, the alternative rejected and why, what breaks at 10× load, and what would change
+for more than one region.
+
 ## Load test
 
 `loadtest/locustfile.py` (Locust is a dev dependency only) has three scenarios: ten
