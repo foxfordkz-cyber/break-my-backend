@@ -1,15 +1,18 @@
 """Injected faults that the other test files don't cover. docs/FAULTS.md links every row."""
 
 import asyncio
+import itertools
 import time
 from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
 from chaos_api import main
-from chaos_api.main import Chaos, create_app
+from chaos_api.main import Chaos, Settings, create_app
 
 from conftest import FakeClock, client_for
 
@@ -23,7 +26,7 @@ async def test_upstream_timeout_is_504_and_opens_the_breaker(
 ) -> None:
     calls = 0
 
-    async def hangs(fail: bool) -> None:
+    async def hangs(fail: bool, *_: object) -> None:
         nonlocal calls
         calls += 1
         await asyncio.sleep(60)
@@ -44,7 +47,7 @@ async def test_slow_upstream_does_not_block_other_requests(
 ) -> None:
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def first_call_is_slow(fail: bool) -> None:
+    async def first_call_is_slow(fail: bool, *_: object) -> None:
         if not entered.is_set():
             entered.set()
             await release.wait()
@@ -97,3 +100,21 @@ async def test_clock_going_back_while_open_waits_at_most_one_cooldown(
 def test_default_clock_ignores_wall_clock_changes() -> None:
     chaos: Chaos = create_app().state.chaos
     assert chaos.clock is time.monotonic
+
+
+async def test_wall_clock_going_back_does_not_stretch_a_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The Redis backend keeps its shared times in wall-clock time; stream slots are not shared.
+    wall = itertools.count(1_790_000_000, -3600)  # every read is an hour earlier
+    fake_time = SimpleNamespace(time=lambda: float(next(wall)), monotonic=time.monotonic)
+    monkeypatch.setattr(main, "time", fake_time)
+    app = create_app(Settings(state_backend="redis", stream_ttl_s=0.1, stream_interval_s=0.01))
+
+    async def snapshot() -> dict[str, Any]:
+        return {}  # no Redis needed: only the deadline is under test
+
+    monkeypatch.setattr(app.state.chaos, "snapshot", snapshot)
+    async with asyncio.timeout(5), client_for(app) as c:
+        r = await c.get("/chaos/metrics/stream")
+    assert r.text.endswith('event: bye\ndata: {"reason": "ttl"}\n\n')

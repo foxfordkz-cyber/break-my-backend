@@ -7,6 +7,7 @@ from fastapi import FastAPI
 
 from chaos_api.idempotency import IdempotencyStore
 from chaos_api.main import Chaos
+from chaos_api.state import Store
 
 from conftest import FakeClock, client_for
 
@@ -63,29 +64,37 @@ async def test_key_expires_after_ttl(
     assert chaos.payments_executed == 2
 
 
-async def test_store_is_capped(clock: FakeClock) -> None:
-    store = IdempotencyStore(ttl_s=3600, max_keys=2, max_keys_per_client=10, clock=clock)
+async def test_store_is_capped(make_store: Callable[..., Store]) -> None:
+    store = make_store(ttl_s=3600, max_keys=2, max_keys_per_client=10)
 
     async def handler() -> dict[str, object]:
         return {}
 
     for key in ("a", "b", "c"):
         await store.run(key, "k", "fp", handler)
-    assert len(store) == 2
+    assert await store.size() == 2
     _, replayed = await store.run("a", "k", "fp", handler)
     assert replayed is False  # "a" was the oldest and got evicted
 
 
-async def test_failed_handler_is_not_stored_and_frees_the_lock(clock: FakeClock) -> None:
-    store = IdempotencyStore(ttl_s=3600, max_keys=10, max_keys_per_client=10, clock=clock)
+async def test_failed_handler_is_not_stored_and_frees_the_lock(
+    make_store: Callable[..., Store],
+) -> None:
+    store = make_store(ttl_s=3600, max_keys=10, max_keys_per_client=1)
 
     async def boom() -> dict[str, object]:
         raise RuntimeError
 
+    async def ok() -> dict[str, object]:
+        return {"ok": True}
+
     with pytest.raises(RuntimeError):
         await store.run("c", "k", "fp", boom)
-    assert len(store) == 0
-    assert store._locks == {}
+    assert await store.size() == 0
+    if isinstance(store, IdempotencyStore):
+        assert store._locks == {}
+    # The retry runs again instead of waiting, and the failed try freed its slot in the cap.
+    assert await asyncio.wait_for(store.run("c", "k", "fp", ok), 1) == ({"ok": True}, False)
 
 
 async def test_flood_from_one_ip_cannot_evict_another_clients_record(
@@ -112,8 +121,8 @@ async def test_parallel_fresh_keys_cannot_overshoot_the_per_client_cap(
     assert sorted(r.status_code for r in responses) == [201] * 5 + [429] * 15
 
 
-async def test_ipv6_client_and_key_cannot_collide(clock: FakeClock) -> None:
-    store = IdempotencyStore(ttl_s=3600, max_keys=10, max_keys_per_client=10, clock=clock)
+async def test_ipv6_client_and_key_cannot_collide(make_store: Callable[..., Store]) -> None:
+    store = make_store(ttl_s=3600, max_keys=10, max_keys_per_client=10)
 
     async def handler() -> dict[str, object]:
         return {}

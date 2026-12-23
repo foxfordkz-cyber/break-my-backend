@@ -4,9 +4,10 @@ Each row is a fault, what the service does about it, and the test that injects t
 and checks that behaviour. `tests/test_faults_doc.py` fails if a row has no test link or
 links to a test that doesn't exist.
 
-Faults are injected in-process: a fake clock (`tests/conftest.py`), a replaced
-`simulated_upstream`, or concurrent requests through `httpx.ASGITransport`. Nothing here
-needs a network or real sleeps longer than 10 ms.
+Most faults are injected in-process: a fake clock (`tests/conftest.py`), a replaced
+`simulated_upstream`, or concurrent requests through `httpx.ASGITransport`. The dropped SSE
+connections and the two-worker rows use a real uvicorn on loopback. With `REDIS_URL` set,
+the tests that touch state also run against that Redis.
 
 | Fault | Injected by | Expected behaviour | Test |
 | --- | --- | --- | --- |
@@ -14,6 +15,10 @@ needs a network or real sleeps longer than 10 ms.
 | SSE client never disconnects (timeout) | fake clock that moves 20 s per read | Stream sends `event: bye` at the 60 s TTL and frees its slot | [`test_stream_ends_at_ttl_and_frees_its_slot`](../tests/test_stream_and_http.py) |
 | Stream slot leaked, cleanup never ran | 20 slots with a passed deadline | Expired slots are dropped on the next connect, so the new stream gets `200` | [`test_expired_slots_are_reclaimed`](../tests/test_stream_and_http.py) |
 | Too many open streams | 20 live slots | `503` with `Retry-After` = seconds until the oldest slot expires | [`test_extra_stream_is_rejected_with_503`](../tests/test_stream_and_http.py) |
+| SSE client drops the connection | real uvicorn on 127.0.0.1, one slot; TCP reset or FIN before reading and after the first event | Slot freed, `chaos_active_streams` back to `0`, no request task left, and a reconnect gets the slot | [`test_dropped_after_first_event_frees_the_slot_for_a_reconnect`](../tests/test_stream_lifecycle.py) |
+| SSE client gone while a write is stuck | ASGI `send` that never completes, on the headers or on an event | Slot freed as soon as the disconnect arrives. Before the fix it stayed taken until the TTL (headers) or until garbage collection (event) | [`test_disconnect_during_a_stuck_write_frees_the_slot_at_once`](../tests/test_stream_lifecycle.py) |
+| SSE client gone while the state store stalls | state read that never answers, then a disconnect | Slot freed as soon as the disconnect arrives, without waiting for the store | [`test_disconnect_while_reading_state_frees_the_slot`](../tests/test_stream_lifecycle.py) |
+| SSE disconnect races the TTL | deadline passes, a new client takes the reclaimed slot, then the old client leaves | The old stream frees only its own slot; the newcomer keeps its | [`test_disconnect_racing_the_ttl_frees_the_slot_once`](../tests/test_stream_lifecycle.py) |
 | Upstream returns errors (500s) | `{"fail": true}` three times | `502` each; then the breaker opens: `503` with `Retry-After: 10`, upstream not called; after the cooldown one probe runs and a success closes the breaker | [`test_closed_open_half_open_closed`](../tests/test_breaker.py) |
 | Upstream still failing after cooldown | failing probe | Breaker goes back to open | [`test_failed_probe_reopens`](../tests/test_breaker.py) |
 | Occasional upstream error | fail, fail, success, fail | A success resets the failure count; the breaker stays closed | [`test_success_resets_failure_count`](../tests/test_breaker.py) |
@@ -27,15 +32,24 @@ needs a network or real sleeps longer than 10 ms.
 | Retry after the key expired | fake clock +3600 s | Key is gone, so the retry charges again (documented 1 h TTL) | [`test_key_expires_after_ttl`](../tests/test_pay.py) |
 | One client floods fresh keys | 100 keys from one IP | `429` after 50 open keys per client; another client's stored payment still replays | [`test_flood_from_one_ip_cannot_evict_another_clients_record`](../tests/test_pay.py) |
 | Fresh keys in parallel | 20 keys at once, cap 5 | Exactly 5 succeed; the cap is counted before the charge awaits | [`test_parallel_fresh_keys_cannot_overshoot_the_per_client_cap`](../tests/test_pay.py) |
-| Wall clock changes (NTP step, DST) | default app clock | State uses `time.monotonic`, which wall-clock changes don't move | [`test_default_clock_ignores_wall_clock_changes`](../tests/test_faults.py) |
+| Duplicate requests on two workers | `uvicorn --workers 2`, 40 keys × 8 identical requests | With `STATE_BACKEND=redis` every key gets one `201` and seven replays | [`test_two_workers_with_redis_charge_each_key_once`](../tests/test_workers.py) |
+| Same, with the in-memory backend (negative control) | as above, `STATE_BACKEND=memory` | At least one key is charged twice: why the memory backend needs one worker | [`test_two_workers_with_memory_can_charge_a_key_twice`](../tests/test_workers.py) |
+| Redis connection drops while a finished charge is saved | first save fails, before or after Redis ran it | Saving is retried, so the retry of the payment is a replay: one charge | [`test_connection_lost_after_the_charge_keeps_the_payment`](../tests/test_redis_shared.py) |
+| Redis stays unreachable after a charge | stand-in for Redis that fails every save | Four tries, then `500`; the handler is not run again by the same request. After the 30 s lease a client's retry charges again (documented) | [`test_saving_gives_up_after_four_tries_and_never_charges_again`](../tests/test_redis_save.py) |
+| Wall clock goes back during an SSE stream | `time.time` that loses an hour on every read, `STATE_BACKEND=redis` | The stream still ends at its TTL, because stream limits use `time.monotonic` | [`test_wall_clock_going_back_does_not_stretch_a_stream`](../tests/test_faults.py) |
+| Malformed `baggage` and `tracestate` headers | 100 bad entries in one request, tracing on and off | Nothing extra is logged | [`test_trace_headers_cannot_write_into_the_log`](../tests/test_tracing.py) |
+| Wall clock changes (NTP step, DST) | default app clock | The memory backend uses `time.monotonic`, which wall-clock changes don't move (Redis needs wall-clock time; see the clock-back rows) | [`test_default_clock_ignores_wall_clock_changes`](../tests/test_faults.py) |
 | Clock goes back: rate limit | fake clock −3600 s after draining | No tokens are granted for negative time: `429`, `Retry-After: 1` | [`test_clock_going_back_does_not_refill_the_bucket`](../tests/test_faults.py) |
 | Clock goes back: payment | fake clock −3600 s after a charge | The stored payment still replays; one charge | [`test_clock_going_back_keeps_the_payment_replayable`](../tests/test_faults.py) |
 | Clock goes back: open breaker | fake clock −1000 s while open | `Retry-After` stays at most the 10 s cooldown, and the breaker probes 10 s later | [`test_clock_going_back_while_open_waits_at_most_one_cooldown`](../tests/test_faults.py) |
 
 ## Not covered here
 
-- Two workers sharing nothing: duplicates that land on different processes are charged
-  twice with the in-memory state. The Redis backend PR adds a two-worker test for this.
-- A process crash mid-charge: in-memory state is lost with the process.
+- A process crash mid-charge: in-memory state is lost with the process. With Redis the
+  key's 30 s claim lease expires and a retry charges; no test kills a worker mid-charge.
+- Redis unreachable with `STATE_BACKEND=redis`: seen by hand, not tested. Stateful endpoints
+  and `/metrics` answer `500`; `/health` and `/chaos/query` answer `200`.
+- A charge slower than the 30 s claim lease: the claim expires and a retry could charge
+  again. The simulated charge is instant, so nothing here reaches it.
 - A clock that goes back and then forward again refills the bucket for the whole gap,
   but never above capacity (5 tokens).

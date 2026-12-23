@@ -18,6 +18,6 @@ RUN useradd --create-home --uid 10001 app
 USER app
 
 EXPOSE 8000
-# One worker on purpose: buckets, the breaker and idempotency keys live in process memory.
+# One worker on purpose: with the default STATE_BACKEND=memory, state lives in process memory.
 # The app writes its own JSON access line, so uvicorn's plain-text one is turned off.
 CMD ["sh", "-c", "exec /app/.venv/bin/uvicorn chaos_api.main:app --host 0.0.0.0 --port ${PORT} --workers 1 --no-access-log"]
