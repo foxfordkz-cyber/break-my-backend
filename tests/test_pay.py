@@ -162,3 +162,81 @@ async def test_ipv6_client_and_key_cannot_collide(make_store: Callable[..., Stor
     await store.run("2001:db8::1", "2:abc-key", "fp", handler)
     _, replayed = await store.run("2001:db8::1:2", "abc-key", "fp", handler)
     assert replayed is False  # with "ip:key" strings both would be "2001:db8::1:2:abc-key"
+
+
+async def test_concurrent_same_key_different_body_charges_once_and_conflicts(
+    client: httpx.AsyncClient, chaos: Chaos
+) -> None:
+    other = {"amount": 9999, "currency": "KZT"}
+    calls = [pay(client, "key-race-diff", BODY) for _ in range(10)] + [
+        pay(client, "key-race-diff", other) for _ in range(10)
+    ]
+    responses = await asyncio.gather(*calls)
+    statuses = sorted(r.status_code for r in responses)
+    assert statuses == [200] * 9 + [201] + [409] * 10
+    assert chaos.payments_executed == 1
+
+
+async def test_same_key_from_another_client_is_independent(app: FastAPI) -> None:
+    chaos: Chaos = app.state.chaos
+    async with client_for(app, "198.51.100.1") as a, client_for(app, "198.51.100.2") as b:
+        first = await pay(a, "shared-key-01", BODY)
+        second = await pay(b, "shared-key-01", {"amount": 100, "currency": "USD"})
+        third = await pay(a, "shared-key-01", BODY)
+    assert (first.status_code, second.status_code, third.status_code) == (201, 201, 200)
+    assert first.json()["payment_id"] != second.json()["payment_id"]
+    assert first.json()["payment_id"] == third.json()["payment_id"]
+    assert chaos.payments_executed == 2
+
+
+async def test_thousand_keys_from_one_client_stay_capped_and_replays_still_work(
+    app: FastAPI,
+) -> None:
+    chaos: Chaos = app.state.chaos
+    async with client_for(app, "198.51.100.1") as victim, client_for(app, "198.51.100.2") as flood:
+        victim_first = await pay(victim, "victim-key-1000")
+        statuses = [(await pay(flood, f"flood-1k-{i:04}")).status_code for i in range(1000)]
+        assert statuses == [201] * 50 + [429] * 950
+        assert (await pay(victim, "victim-key-1000")).json()["payment_id"] == victim_first.json()[
+            "payment_id"
+        ]
+        assert (await pay(flood, "flood-1k-0000")).status_code == 200
+        assert (
+            await pay(flood, "flood-1k-0000", {"amount": 1, "currency": "KZT"})
+        ).status_code == 409
+    assert await chaos.payments.size() == 51
+    assert chaos.payments_executed == 51
+
+
+async def test_key_expires_when_more_than_100_keys_expire_at_once(
+    make_store: Callable[..., Store], clock: FakeClock
+) -> None:
+    store = make_store(ttl_s=3600, max_keys=500, max_keys_per_client=150)
+
+    async def handler() -> dict[str, object]:
+        return {"ok": True}
+
+    for i in range(120):
+        await store.run("c1", f"bulk-key-{i:03}", "fp", handler)
+    clock.advance(3600)
+    # Key 119 sits past the 100-item batch in Redis forget_expired and must still expire.
+    _, replayed = await store.run("c1", "bulk-key-119", "fp", handler)
+    assert replayed is False
+
+
+async def test_expired_key_is_not_replayed_after_clock_went_back(
+    make_store: Callable[..., Store], clock: FakeClock
+) -> None:
+    store = make_store(ttl_s=3600, max_keys=10, max_keys_per_client=10)
+
+    async def handler() -> dict[str, object]:
+        return {"ok": True}
+
+    await store.run("c1", "key-first", "fp", handler)  # at t=1000
+    clock.advance(-500)
+    await store.run("c1", "key-older-ts", "fp", handler)  # at t=500
+    clock.advance(3600)  # t=4100: key-older-ts is 3600 s old, key-first is 3100 s old
+    _, replayed_expired = await store.run("c1", "key-older-ts", "fp", handler)
+    _, replayed_live = await store.run("c1", "key-first", "fp", handler)
+    assert replayed_expired is False
+    assert replayed_live is True
