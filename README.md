@@ -155,6 +155,28 @@ slow upstream, duplicate requests, clock skew), what the service does, and the t
 proves it. The simulated upstream is cancelled after `upstream_timeout_s` (2 s by default);
 a timeout returns `504` and counts as a breaker failure, like a `502`.
 
+### SSE slots come back
+
+The stream cap is only useful if a slot is returned when a stream ends, however it ends.
+`tests/test_stream_lifecycle.py` checks that on a real uvicorn server on `127.0.0.1` with
+one slot and a fake clock: a single stream holds the slot and `chaos_active_streams` reads
+`1`; after a TCP reset or a normal close, before anything is read or after the first
+event, the slot is free, the gauge is `0`, no request task is left and a reconnect gets
+`200`; the 60 s TTL ends a stream with `event: bye` and frees its slot. Disconnects while a
+write is stuck, and a disconnect racing the TTL, are driven over ASGI so the order of
+events is exact. No network beyond loopback, no fixed sleeps, every wait capped at 5 s.
+
+```bash
+uv run --locked pytest -v tests/test_stream_lifecycle.py
+```
+
+These tests found a leak in the ASGI contract: if the client vanished while `send` was
+still blocked on the headers, the slot stayed taken until the TTL, and if it vanished while
+`send` was blocked on an event, until garbage collection. `SlotStreamingResponse` now frees
+the slot when the response ends, whatever the reason. The leak depends on how the server
+reports a lost client: uvicorn unblocks a stuck `send` itself, and the old code did not leak
+there when a client stopped reading, filled the write buffer and reset the connection.
+
 ## Tracing
 
 OpenTelemetry tracing is off unless `OTEL_TRACES_EXPORTER` says otherwise:
@@ -270,6 +292,35 @@ On Render:
   Pass `--skip-sse` to leave the streams alone, and `--max-streams` if the cap was changed.
 - The rate-limit and idempotency rows are only meaningful once the client IP mapping is
   checked (see "Client IP on Render").
+
+#### Reachability only: `--health-only`
+
+The full run is a **logic check**: it proves the rate limiter, idempotency store and
+stream cap behave, and it has side effects to do so. `--health-only` is a
+**reachability check** for a reviewer or whoever is on call: it answers "is the process up
+and answering?" and nothing more.
+
+```bash
+python scripts/verify_deploy.py --health-only http://127.0.0.1:8000
+```
+
+```text
+check        result  detail
+GET /health  PASS    200 {'status': 'ok'}
+```
+
+- It sends exactly one `GET /health`: no `/chaos` calls, no payment, no SSE stream, no
+  retry, and it does not touch your rate-limit bucket.
+- A redirect fails the check (`HTTP 301 (redirects are not followed)`) instead of being
+  followed, so a wrong base URL can't send the probe somewhere else.
+- It passes only on `200`, `Content-Type: application/json` and a body of exactly
+  `{"status": "ok"}`. On any other status, invalid JSON or an unexpected shape, the row
+  names the problem but never prints the response body, the redirect target or the URL.
+- The base URL must be `http://` or `https://`, without credentials, query or fragment.
+  Exit code `0` means up, `1` means the check failed, `2` means bad arguments.
+- The default timeout is 15 s (at most 120). A sleeping free-plan instance can take
+  longer to wake, so pass `--timeout 90` if a `FAIL` might just be a cold start.
+- A `PASS` says nothing about the limits or idempotency. Run the full script for that.
 
 ## Limits and trade-offs
 
