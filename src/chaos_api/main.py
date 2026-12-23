@@ -107,6 +107,7 @@ class Chaos:
 
     settings: Settings
     clock: Callable[[], float]
+    stream_clock: Callable[[], float]
     limiter: Limiter
     breaker: Breaker
     payments: Store
@@ -221,6 +222,9 @@ def create_app(
     provider = tracer_provider or make_tracer_provider(s.traces_exporter)
     tracer = provider.get_tracer("chaos_api")
     redis: Redis | None = None
+    # SSE slots are per process with either backend, so their clock is never shared and a
+    # wall-clock step can't stretch a stream past its TTL.
+    stream_clock = clock or time.monotonic
     if s.state_backend == "memory":
         # monotonic can't jump with the wall clock, but it only means something in one process.
         clock = clock or time.monotonic
@@ -231,7 +235,7 @@ def create_app(
         redis, (limiter, breaker, payments) = redis_state(s, clock)
     else:
         raise ValueError(f"STATE_BACKEND must be memory or redis, not {s.state_backend!r}")
-    chaos = Chaos(s, clock, limiter, breaker, payments, open_catalog())
+    chaos = Chaos(s, clock, stream_clock, limiter, breaker, payments, open_catalog())
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -403,7 +407,7 @@ def create_app(
 
     @app.get("/chaos/metrics/stream", response_model=None)
     async def metrics_stream() -> JSONResponse | StreamingResponse:
-        now = chaos.clock()
+        now = chaos.stream_clock()
         # Drop slots past their deadline, so a stream whose cleanup never ran can't
         # hold a slot for longer than one TTL.
         chaos.streams = {sid: end for sid, end in chaos.streams.items() if end > now}
@@ -423,7 +427,7 @@ def create_app(
 
         async def events() -> AsyncGenerator[str, None]:
             try:
-                while chaos.clock() < deadline:
+                while chaos.stream_clock() < deadline:
                     yield f"event: metrics\ndata: {json.dumps(await chaos.snapshot())}\n\n"
                     await asyncio.sleep(s.stream_interval_s)
                 yield 'event: bye\ndata: {"reason": "ttl"}\n\n'
