@@ -106,3 +106,12 @@ async def test_two_workers_with_memory_can_charge_a_key_twice(server: str) -> No
     """The reason the memory backend must run with one worker, shown, not just claimed."""
     created = [counts[201] for counts in (await charges_per_key(server)).values()]
     assert max(created) == 2, f"no key reached both workers; 201s per key: {created}"
+
+
+@pytest.mark.parametrize("backend", ["redis"], indirect=True)
+async def test_two_workers_with_redis_share_one_rate_limit_bucket(server: str) -> None:
+    async with httpx.AsyncClient(base_url=server, timeout=30) as client:
+        responses = await asyncio.gather(*(client.post("/chaos/rate-limit") for _ in range(20)))
+    statuses = Counter(r.status_code for r in responses)
+    assert statuses[200] == 5
+    assert statuses[429] == 15

@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -167,17 +168,46 @@ def open_catalog() -> sqlite3.Connection:
     return db
 
 
+def _parse_ip(raw: str) -> str | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.compressed
+
+
 def client_ip(request: Request, s: Settings) -> str:
     if s.client_ip_header:
-        if address := request.headers.get(s.client_ip_header):
-            return address
+        values = request.headers.getlist(s.client_ip_header)
+        if len(values) == 1 and (parsed := _parse_ip(values[0])) is not None:
+            return parsed
         # Any other address here can be the proxy's own and change between requests, which would
         # charge one payment more than once. An error is visible; a double charge is not.
-        raise HTTPException(500, f"No {s.client_ip_header} header from the proxy")
-    if s.trust_proxy and (forwarded := request.headers.get("x-forwarded-for")):
-        # The proxy appends the address it saw, so the last entry can't be forged.
-        return forwarded.split(",")[-1].strip()
-    return request.client.host if request.client else "unknown"
+        raise HTTPException(500, f"No valid {s.client_ip_header} header from the proxy")
+    if s.trust_proxy and (forwarded := request.headers.getlist("x-forwarded-for")):
+        # The proxy appends the address it saw, so the last entry of the last header can't be
+        # forged. Ignore malformed values so a visitor cannot invent an arbitrary bucket key.
+        last = forwarded[-1].split(",")[-1]
+        if (parsed := _parse_ip(last)) is not None:
+            return parsed
+    peer = request.client.host if request.client else "unknown"
+    return _parse_ip(peer) or peer
+
+
+def rate_limit_key(ip: str) -> str:
+    """Bucket IPv6 visitors by /64 subnet so neighbours in one allocation share a bucket."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if isinstance(addr, ipaddress.IPv6Address):
+        return str(ipaddress.IPv6Network((addr, 64), strict=False))
+    return addr.compressed
 
 
 async def simulated_upstream(fail: bool, tracer: trace.Tracer) -> None:
@@ -306,7 +336,7 @@ def create_app(
             except HTTPException:
                 used = None  # still show the rest: this endpoint is for finding out why
             return {
-                "x_forwarded_for": request.headers.get("x-forwarded-for"),
+                "x_forwarded_for": ", ".join(request.headers.getlist("x-forwarded-for")) or None,
                 "peer": request.client.host if request.client else None,
                 "client_ip": used,
                 "trust_proxy": s.trust_proxy,
@@ -315,7 +345,7 @@ def create_app(
     @app.post("/chaos/rate-limit")
     async def rate_limit(request: Request) -> JSONResponse:
         ip = client_ip(request, s)
-        decision = await chaos.limiter.hit(ip)
+        decision = await chaos.limiter.hit(rate_limit_key(ip))
         trace.get_current_span().set_attribute("chaos.rate_limit.allowed", decision.allowed)
         headers = {"X-RateLimit-Remaining": str(decision.remaining)}
         if not decision.allowed:
