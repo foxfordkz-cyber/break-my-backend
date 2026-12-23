@@ -1,10 +1,10 @@
 # Service level objectives
 
-Three SLOs, each computed from the metrics added in v1.1 (`/metrics`). The targets are
-**proposed starting points, not measurements**: no Prometheus scrapes the Render
-deployment today, so there is no production history to set them from. The only measured
-numbers in this repo are from a load test on one machine over loopback
-([LOADTEST.md](LOADTEST.md)), and they are quoted below only as context.
+Three SLOs. SLO 1 needs a probe from outside; SLO 2 and SLO 3 are computed from the app's own
+`/metrics`. The targets are **proposed starting points, not measurements**: no Prometheus
+probes or scrapes the Render deployment today, so there is no production history to set them
+from. The only measured numbers in this repo are from a load test on one machine over
+loopback ([LOADTEST.md](LOADTEST.md)), and they are quoted below only as context.
 
 `tests/test_slo_doc.py` checks that every app metric, route and `le` bucket used in the
 queries below exists in the real `/metrics` output.

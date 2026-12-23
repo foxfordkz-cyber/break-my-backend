@@ -69,7 +69,7 @@ uv run ruff check . && uv run mypy src tests scripts && uv run pytest
 ## Configuration
 
 Everything is an environment variable, and every one is optional. With none set, the app
-needs no Redis and no trace collector.
+needs no Redis and no trace collector, and loads neither client library.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
@@ -103,8 +103,10 @@ so does the breaker (each worker counts its own failures).
 What stays per process even with Redis: the payment counter in the SSE stream, the SSE
 slot limit (20 per process), and the Prometheus metrics. With Redis the clock is wall-clock
 time (`time.time()`), because a monotonic clock means nothing in another process, so all
-instances must keep their clocks in sync with NTP. A pending payment claim is a 30 s lease:
-if a worker dies mid-charge, the key is free again after 30 s. Lua scripts build key names
+instances must keep their clocks in sync with NTP. Stream time limits are not shared, so they
+stay on the monotonic clock. A pending payment claim is a 30 s lease: if a worker dies
+mid-charge, the key is free again after 30 s. If the connection drops while a finished charge
+is being saved, saving is tried up to four times within 10 s. Lua scripts build key names
 from the prefix, which needs a single Redis node, not Redis Cluster.
 
 ## Security headers and input limits
@@ -160,7 +162,7 @@ OpenTelemetry tracing is off unless `OTEL_TRACES_EXPORTER` says otherwise:
 
 | Value | Where spans go |
 | --- | --- |
-| `none` (default) | Nowhere. The tracer is a no-op and no exporter is created. |
+| `none` (default) | Nowhere. The tracing middleware is not installed and the SDK is not loaded. |
 | `console` | Printed as JSON to stdout. Use it in development. |
 | `otlp` | OTLP over HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://localhost:4318`), so any local collector or Jaeger works. No vendor account. |
 
@@ -180,13 +182,15 @@ a raw path), with the status code and an error status for `5xx`. Inside it:
 - `POST /chaos/rate-limit` spans carry `chaos.rate_limit.allowed`.
 
 An incoming `traceparent` header is honoured, so a caller's trace continues into this
-service. Browsers can't send it, because CORS doesn't allow that header.
+service. Browsers can't send it, because CORS doesn't allow that header. `baggage` and
+`tracestate` are ignored: OpenTelemetry logs malformed entries of both, so reading them would
+let a visitor write into the log.
 
 ### SLOs
 
-[docs/SLO.md](docs/SLO.md) proposes three SLOs (`/health` availability, `/chaos/pay`
-latency and errors) with the PromQL that computes them from `/metrics`. The targets are
-proposals: nothing scrapes the deployment yet, so none of them is measured.
+[docs/SLO.md](docs/SLO.md) proposes three SLOs with their PromQL: `/health` availability from
+an outside probe, and `/chaos/pay` latency and errors from `/metrics`. The targets are
+proposals: no Prometheus probes or scrapes the deployment yet, so none of them is measured.
 
 ## How it is tested
 
@@ -350,6 +354,10 @@ GET /health  PASS    200 {'status': 'ok'}
 - **A charge must finish within its 30 s Redis lease.** The lease is not renewed, so a
   slower charge loses its claim and a retry could charge again. The simulated charge is
   instant; a real provider call would need a timeout below the lease, or a renewed lease.
+- **A Redis outage right after a charge can still charge twice.** If all four tries to save
+  the result fail, or the worker dies before saving, the client gets no `201` although the
+  charge went through. Once the lease ends, a retry with the same key charges again. Only an
+  idempotency key at the payment provider itself closes that gap.
 - **Bounded memory.** Rate-limit buckets: at most 10,000 IPs (least recently used is
   dropped). Idempotency records: at most 10,000, each kept for 1 hour, and at most 50 per
   client IP. Breaker history: last 20 transitions. Streams: 20 per process. Redis has the

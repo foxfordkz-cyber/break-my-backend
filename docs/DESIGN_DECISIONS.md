@@ -190,7 +190,11 @@ What Redis costs:
 - A round trip per decision, and Redis becomes a hard dependency. While it is unreachable
   the stateful endpoints answer `500`. There is no fallback to memory; one would turn an
   outage into silent double charges.
-- Wall-clock time instead of a monotonic clock, so all instances need NTP.
+- Wall-clock time instead of a monotonic clock, so all instances need NTP. Stream time limits
+  are per process and stay monotonic.
 - A payment's claim is a 30 s lease that is not renewed. A charge slower than that loses its
   claim, and a retry could charge again. A real provider call needs a timeout below the lease.
+- Charging and saving the result are two steps. Saving is retried when the connection drops
+  (four tries within 10 s), but if they all fail, or the worker dies in between, a retry after
+  the lease charges again. Only the provider's own idempotency key closes that gap.
 - One Redis node, not Redis Cluster, because the scripts build key names from a prefix.
