@@ -28,6 +28,7 @@ the tests that touch state also run against that Redis.
 | Probe cancelled mid-call | probe task cancelled | Half-open is not stuck: the next call is admitted as the probe | [`test_cancelled_probe_does_not_wedge_half_open`](../tests/test_breaker.py) |
 | Duplicate request (retry) | same `Idempotency-Key` and body, twice | `201`, then `200` with `Idempotent-Replayed: true` and the same `payment_id`; one charge | [`test_retry_replays_without_second_charge`](../tests/test_pay.py) |
 | Duplicate requests in parallel | 20 identical requests at once | One `201`, nineteen `200`, one charge | [`test_concurrent_identical_requests_execute_once`](../tests/test_pay.py) |
+| Proxy stops sending the visitor's address | `CLIENT_IP_HEADER` set, header missing, two copies through two internal addresses | `500` for both and no charge, instead of guessing an address and charging twice | [`test_payment_is_refused_when_the_proxy_sends_no_visitor_address`](../tests/test_pay.py) |
 | Same key, different body | key reused with another amount | `409`; no second charge | [`test_same_key_different_payload_is_409`](../tests/test_pay.py) |
 | Retry after the key expired | fake clock +3600 s | Key is gone, so the retry charges again (documented 1 h TTL) | [`test_key_expires_after_ttl`](../tests/test_pay.py) |
 | One client floods fresh keys | 100 keys from one IP | `429` after 50 open keys per client; another client's stored payment still replays | [`test_flood_from_one_ip_cannot_evict_another_clients_record`](../tests/test_pay.py) |

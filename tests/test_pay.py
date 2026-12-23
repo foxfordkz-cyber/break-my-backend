@@ -50,6 +50,20 @@ async def test_retry_through_another_proxy_is_still_a_retry(
     assert app.state.chaos.payments_executed == 1
 
 
+async def test_payment_is_refused_when_the_proxy_sends_no_visitor_address(
+    make_app: Callable[..., FastAPI],
+) -> None:
+    # Guessing from X-Forwarded-For here would charge both copies.
+    app = make_app(trust_proxy=True, client_ip_header="CF-Connecting-IP")
+    statuses = []
+    async with client_for(app) as c:
+        for hop in ("10.25.36.213", "10.29.87.5"):
+            headers = {"Idempotency-Key": "key-hops-2", "X-Forwarded-For": f"9.9.9.9, {hop}"}
+            statuses.append((await c.post("/chaos/pay", json=BODY, headers=headers)).status_code)
+    assert statuses == [500, 500]
+    assert app.state.chaos.payments_executed == 0
+
+
 async def test_same_key_different_payload_is_409(client: httpx.AsyncClient, chaos: Chaos) -> None:
     await pay(client, "key-00002")
     r = await pay(client, "key-00002", {"amount": 9999, "currency": "KZT"})
