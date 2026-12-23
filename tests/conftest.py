@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from opentelemetry.trace import TracerProvider
 from redis.asyncio import Redis
 
 from chaos_api.breaker import CircuitBreaker
@@ -88,7 +89,7 @@ async def make_app(
 ) -> AsyncIterator[Callable[..., FastAPI]]:
     apps: list[FastAPI] = []
 
-    def make(**overrides: Any) -> FastAPI:
+    def make(tracer_provider: TracerProvider | None = None, **overrides: Any) -> FastAPI:
         base = Settings(
             trust_proxy=False,
             stream_interval_s=0,
@@ -96,7 +97,7 @@ async def make_app(
             redis_url=REDIS_URL,
             redis_prefix=fresh_prefix(),
         )
-        app = create_app(replace(base, **overrides), clock)
+        app = create_app(replace(base, **overrides), clock, tracer_provider)
         apps.append(app)
         return app
 

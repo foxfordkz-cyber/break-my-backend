@@ -1,16 +1,16 @@
 import asyncio
-from collections.abc import AsyncIterator
-from dataclasses import replace
+from collections.abc import AsyncIterator, Callable
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind, StatusCode
 
-from chaos_api.main import Settings, create_app
+from chaos_api.main import Settings
 from chaos_api.tracing import make_tracer_provider
 
 from conftest import FakeClock, client_for
@@ -24,11 +24,12 @@ def spans() -> InMemorySpanExporter:
 
 
 @pytest.fixture
-async def traced(spans: InMemorySpanExporter, clock: FakeClock) -> AsyncIterator[httpx.AsyncClient]:
+async def traced(
+    spans: InMemorySpanExporter, make_app: Callable[..., FastAPI]
+) -> AsyncIterator[httpx.AsyncClient]:
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(spans))
-    app = create_app(replace(Settings(trust_proxy=False), stream_interval_s=0), clock, provider)
-    async with client_for(app) as c:
+    async with client_for(make_app(tracer_provider=provider)) as c:
         yield c
 
 
@@ -101,11 +102,12 @@ async def test_open_breaker_has_no_upstream_span(
     for _ in range(3):
         await traced.post("/chaos/upstream", json={"fail": True})
     spans.clear()
-    assert (await traced.post("/chaos/upstream", json={"fail": False})).status_code == 503
+    r = await traced.post("/chaos/upstream", json={"fail": False})
+    assert r.status_code == 503
     assert named(spans, "upstream.call") == []  # fail fast: the upstream was not called
     (server,) = named(spans, "POST /chaos/upstream")
     assert server.attributes is not None
-    assert server.attributes["chaos.breaker.state"] == "open"
+    assert server.attributes["chaos.breaker.state"] == "open" == r.json()["breaker"]["state"]
 
 
 async def test_incoming_traceparent_is_continued(
