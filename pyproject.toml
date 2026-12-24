@@ -38,7 +38,7 @@ target-version = "py312"
 select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "RUF"]
 
 [tool.ruff.lint.isort]
-known-local-folder = ["conftest"]
+known-local-folder = ["conftest", "histories"]
 
 [tool.mypy]
 strict = true

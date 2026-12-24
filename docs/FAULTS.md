@@ -29,6 +29,12 @@ the tests that touch state also run against that Redis.
 | Duplicate request (retry) | same `Idempotency-Key` and body, twice | `201`, then `200` with `Idempotent-Replayed: true` and the same `payment_id`; one charge | [`test_retry_replays_without_second_charge`](../tests/test_pay.py) |
 | Duplicate requests in parallel | 20 identical requests at once | One `201`, nineteen `200`, one charge | [`test_concurrent_identical_requests_execute_once`](../tests/test_pay.py) |
 | Proxy stops sending the visitor's address | `CLIENT_IP_HEADER` set, header missing, two copies through two internal addresses | `500` for both and no charge, instead of guessing an address and charging twice | [`test_payment_is_refused_when_the_proxy_sends_no_visitor_address`](../tests/test_pay.py) |
+| Request cancelled while the provider has the charge | request cancelled after the money moved, before the answer | The charge runs to its end and is stored; the retry is a replay | [`test_a_charge_goes_on_when_its_request_is_cancelled`](../tests/test_promises.py) |
+| Shutdown while a charge without a request runs | request cancelled, then the app stops | Shutdown waits until the result is stored | [`test_shutdown_waits_for_a_charge_whose_request_is_gone`](../tests/test_promises.py) |
+| Lease ends before the save | the claim disappears from Redis during the charge | The result is saved if nobody took the key meanwhile | [`test_a_charge_that_outlived_its_lease_is_still_saved`](../tests/test_promises.py) |
+| Worker stands still while it claims a key | the answer to the claim arrives after the lease | The worker does not charge; it asks again and gets a replay | [`test_a_claim_whose_answer_came_too_late_does_not_charge`](../tests/test_promises.py) |
+| Clocks of two workers differ by seconds when a key expires | record gone in Redis, its index entry still there | A new claim removes the old entry, so the entry cannot delete the claim | [`test_an_old_index_entry_does_not_delete_a_new_claim`](../tests/test_promises.py) |
+| Any mix of duplicates, cancels, lost connections, dead workers and clock jumps | random histories, for both stores | The four promises of [PROMISES.md](PROMISES.md) hold | [`test_random_histories_keep_every_promise`](../tests/test_histories.py) |
 | Same key, different body | key reused with another amount | `409`; no second charge | [`test_same_key_different_payload_is_409`](../tests/test_pay.py) |
 | Retry after the key expired | fake clock +3600 s | Key is gone, so the retry charges again (documented 1 h TTL) | [`test_key_expires_after_ttl`](../tests/test_pay.py) |
 | One client floods fresh keys | 100 keys from one IP | `429` after 50 open keys per client; another client's stored payment still replays | [`test_flood_from_one_ip_cannot_evict_another_clients_record`](../tests/test_pay.py) |
@@ -46,11 +52,11 @@ the tests that touch state also run against that Redis.
 
 ## Not covered here
 
-- A process crash mid-charge: in-memory state is lost with the process. With Redis the
-  key's 30 s claim lease expires and a retry charges; no test kills a worker mid-charge.
+- A real process killed mid-charge: the random histories cut a worker off from Redis in the middle
+  of a charge, but no test kills an operating system process there.
 - Redis unreachable with `STATE_BACKEND=redis`: seen by hand, not tested. Stateful endpoints
   and `/metrics` answer `500`; `/health` and `/chaos/query` answer `200`.
-- A charge slower than the 30 s claim lease: the claim expires and a retry could charge
-  again. The simulated charge is instant, so nothing here reaches it.
+- A charge slower than 10 s with Redis can outlive its claim, and a retry could charge again.
+  The histories contain such charges and accept the second one ([PROMISES.md](PROMISES.md)).
 - A clock that goes back and then forward again refills the bucket for the whole gap,
   but never above capacity (5 tokens).
