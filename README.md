@@ -83,6 +83,11 @@ needs no Redis and no trace collector, and loads neither client library.
 | `TRUST_PROXY` | off | `1` reads the client IP from the end of `X-Forwarded-For` when `CLIENT_IP_HEADER` is off. |
 | `DEBUG_CLIENT_IP` | off | `1` adds `GET /debug/client-ip`, see "Client IP on Render". |
 
+uvicorn has a proxy setting of its own: it believes `X-Forwarded-For` from anybody who connects
+from `127.0.0.1`, before the app sees the request. With `TRUST_PROXY` off a forged header then still
+gives a new rate-limit bucket and a new set of payment keys. The Dockerfile starts uvicorn with
+`--no-proxy-headers`. Add that flag to your own command too, also when you try it on your computer.
+
 ## State backends
 
 `STATE_BACKEND` picks where the token buckets, idempotency keys and breaker live.
