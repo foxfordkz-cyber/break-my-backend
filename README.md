@@ -124,6 +124,9 @@ read its rejections:
   `application/json` (a `charset` parameter is fine). Anything else, or no `Content-Type`
   at all, is `415`; before this it was a `422` from validation. `POST /chaos/rate-limit`
   takes no body and still accepts an empty `POST`.
+- **Input that JSON cannot write back.** A `422` repeats the bad input. `NaN`, `Infinity`, half
+  a surrogate pair or a thousand nested lists can be read but not written, so for these the
+  `422` names the field and leaves the input out.
 - **Headers on every response.** `X-Content-Type-Options: nosniff`,
   `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
   `Strict-Transport-Security: max-age=31536000`, and

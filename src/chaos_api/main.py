@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from opentelemetry import trace
@@ -316,6 +318,19 @@ def create_app(
     if not isinstance(provider, trace.NoOpTracerProvider):
         app.add_middleware(TraceRequests, tracer=tracer)
     app.add_middleware(Observe, metrics=chaos.metrics)  # added last, so it wraps CORS too
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError) -> Response:
+        try:
+            return await request_validation_exception_handler(request, exc)
+        except (ValueError, RecursionError):
+            # FastAPI's 422 repeats the input, but json.loads accepts more than JSONResponse can
+            # write: NaN, Infinity, half a surrogate pair, a thousand nested lists. Leave the
+            # input out then; json.dumps writes ASCII only, so any key name in `loc` is safe.
+            errors = [{k: e[k] for k in ("type", "loc", "msg")} for e in exc.errors()]
+            return Response(
+                json.dumps({"detail": errors}), status_code=422, media_type="application/json"
+            )
 
     # Every handler is `async def` on purpose: they run on the event loop thread, so the
     # plain dicts in `chaos` are never touched by two threads at once.

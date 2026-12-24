@@ -92,3 +92,32 @@ async def test_rejections_keep_cors_headers(client: httpx.AsyncClient) -> None:
     r = await client.post("/chaos/query", content=b"{}", headers={**origin, "Content-Type": "x/y"})
     assert r.status_code == 415
     assert r.headers["access-control-allow-origin"] == origin["Origin"]
+
+
+UNPRINTABLE = {
+    "nan": '{"amount": NaN, "currency": "KZT"}',
+    "infinity": '{"amount": 1e999, "currency": "KZT"}',
+    "half a surrogate pair": r'{"amount": 1, "currency": "\ud800"}',
+    "in a key": r'{"amount": 1, "currency": "KZT", "\ud800": 1}',
+    "1,500 nested lists": '{"amount": ' + "[" * 1500 + "]" * 1500 + ', "currency": "KZT"}',
+}
+
+
+@pytest.mark.parametrize("body", UNPRINTABLE.values(), ids=UNPRINTABLE.keys())
+async def test_input_that_json_cannot_repeat_is_still_422(
+    client: httpx.AsyncClient, body: str
+) -> None:
+    # A 422 repeats the bad input. json.loads accepts these, but they can't be written into the
+    # answer, so the error about the error was a 500 with a traceback in the log.
+    r = await client.post("/chaos/pay", content=body, headers=PAY)
+    assert r.status_code == 422
+    (error,) = r.json()["detail"]
+    assert error["loc"][0] == "body"
+    assert error["msg"]
+
+
+async def test_other_validation_errors_still_repeat_the_input(client: httpx.AsyncClient) -> None:
+    body = {"amount": -5, "currency": "KZT"}
+    r = await client.post("/chaos/pay", json=body, headers=PAY)
+    assert r.status_code == 422
+    assert r.json()["detail"][0]["input"] == -5
