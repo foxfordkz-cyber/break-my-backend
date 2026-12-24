@@ -25,25 +25,30 @@ charge on the live demo.
 
 ## Try it
 
-```bash
-API=http://127.0.0.1:8000   # or your deployed URL
+The service runs at https://break-my-backend.onrender.com. It sleeps when idle, so the first answer
+can take 30–50 s. To use your own copy, start it first, see [Run locally](#run-locally).
+The commands need bash; on Windows use Git Bash.
 
-# Rate limit: five 200s, then 429
-for i in $(seq 1 6); do curl -s -o /dev/null -w "%{http_code} " -X POST $API/chaos/rate-limit; done; echo
+```bash
+API=https://break-my-backend.onrender.com   # your own copy: http://127.0.0.1:8000
+
+# Rate limit: eight at once, five 200s and three 429s in any order
+(for i in $(seq 1 8); do curl -s -o /dev/null -w "%{http_code} " -X POST $API/chaos/rate-limit & done; wait); echo
 curl -si -X POST $API/chaos/rate-limit | grep -iE '^HTTP|retry-after|x-ratelimit'
 
-# Circuit breaker: 502 502 502, then 503 without calling the upstream
+# Circuit breaker: 502 502 502, then 503 without calling the upstream.
+# All visitors share it, so 503 comes earlier if it was opened a moment ago.
 for i in 1 2 3 4; do
   curl -s -o /dev/null -w "%{http_code} " -X POST $API/chaos/upstream \
     -H 'Content-Type: application/json' -d '{"fail":true}'
 done; echo
 
-# Idempotency: three parallel clicks, one charge
-for i in 1 2 3; do
+# Idempotency: three parallel clicks, one charge: one 201 and two 200s
+(for i in 1 2 3; do
   curl -s -o /dev/null -w "%{http_code} " -X POST $API/chaos/pay \
     -H 'Idempotency-Key: demo-key-1' -H 'Content-Type: application/json' \
     -d '{"amount":5000,"currency":"KZT"}' &
-done; wait; echo
+done; wait); echo
 # Same key, different amount: 409
 curl -s -X POST $API/chaos/pay -H 'Idempotency-Key: demo-key-1' \
   -H 'Content-Type: application/json' -d '{"amount":1,"currency":"KZT"}'
@@ -51,7 +56,7 @@ curl -s -X POST $API/chaos/pay -H 'Idempotency-Key: demo-key-1' \
 # Injection is just text
 curl -s -X POST $API/chaos/query -H 'Content-Type: application/json' -d "{\"name\":\"' OR 1=1 --\"}"
 
-# Live state
+# Live state, one event a second for 60 s, Ctrl+C stops it
 curl -N $API/chaos/metrics/stream
 ```
 
@@ -60,8 +65,14 @@ curl -N $API/chaos/metrics/stream
 Needs [uv](https://docs.astral.sh/uv/).
 
 ```bash
+git clone https://github.com/foxfordkz-cyber/break-my-backend && cd break-my-backend
 uv sync
-uv run uvicorn chaos_api.main:app --reload
+uv run uvicorn chaos_api.main:app --reload   # keeps running on http://127.0.0.1:8000
+```
+
+The checks, in a second terminal:
+
+```bash
 uv run ruff check . && uv run mypy src tests scripts && uv run pytest
 ```
 
