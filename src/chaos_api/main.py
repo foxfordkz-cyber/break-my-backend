@@ -79,6 +79,8 @@ class Settings:
     debug_client_ip: bool = field(default_factory=lambda: os.getenv("DEBUG_CLIENT_IP") == "1")
     # The largest real body is under 200 bytes; anything far bigger is an attack or a bug.
     max_body_bytes: int = 8192
+    # And it has to arrive in this time, so nobody can hold a request open by not finishing it.
+    max_body_s: float = 10.0
     # none (default), console or otlp; see tracing.py.
     traces_exporter: str = field(default_factory=lambda: os.getenv("OTEL_TRACES_EXPORTER", "none"))
     # memory (default): one process, one worker. redis: state shared by every worker.
@@ -301,7 +303,9 @@ def create_app(
     app.state.chaos = chaos
     app.state.redis = redis
     # Innermost, so CORS headers still reach a browser that gets a 413 or 415.
-    app.add_middleware(Guard, max_body_bytes=s.max_body_bytes, json_paths=JSON_PATHS)
+    app.add_middleware(
+        Guard, max_body_bytes=s.max_body_bytes, max_body_s=s.max_body_s, json_paths=JSON_PATHS
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[PORTFOLIO_ORIGIN],

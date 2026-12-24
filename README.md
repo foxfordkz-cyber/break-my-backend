@@ -120,6 +120,10 @@ read its rejections:
 - **Body size.** A body over 8 KiB is `413`. It is checked against `Content-Length` first
   and then counted as it arrives, so a chunked upload with no length is capped too. The
   largest real body is under 200 bytes.
+- **Body time.** The body has 10 s to arrive completely, then the answer is `408` and the
+  connection is closed. uvicorn has no such limit: before this one, 200 clients that sent the
+  headers and one byte still held 200 requests after 25 s. Slow headers are not covered, see
+  "Limits and trade-offs".
 - **Content type.** `POST /chaos/upstream`, `/chaos/pay` and `/chaos/query` take only
   `application/json` (a `charset` parameter is fine). Anything else, or no `Content-Type`
   at all, is `415`; before this it was a `422` from validation. `POST /chaos/rate-limit`
@@ -418,6 +422,9 @@ GET /health  PASS    200 {'status': 'ok'}
   networks. Many people behind one NAT share those 50 keys.
 - **Client IP.** The limits are only as good as the address behind them; see "Client IP on
   Render". Everyone behind one NAT counts as one visitor.
+- **Slow headers and idle connections.** A client that never finishes its request headers holds
+  a connection, not a request. The app doesn't see it and uvicorn has no time limit for it. The
+  proxy in front has to close such connections.
 - **Streams are not capped per IP.** One client can open all 20 SSE slots. Each slot
   frees itself after 60 s, but a client that keeps reconnecting can keep them busy. The
   fix would be a small per-IP stream limit; it isn't added because a blocked stream is
