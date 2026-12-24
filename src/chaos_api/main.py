@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 PORTFOLIO_ORIGIN = "https://foxfordkz-cyber.github.io"
 LOCALHOST_ORIGIN = r"http://localhost(:\d+)?"  # Starlette full-matches this regex
 JSON_PATHS = frozenset({"/chaos/upstream", "/chaos/pay", "/chaos/query"})  # take a JSON body
+SQLITE_MAX_INT = 2**63 - 1  # a bigger bound parameter is an OverflowError
 
 PRODUCTS = [
     ("USB-C cable", 1990),
@@ -105,8 +106,8 @@ class Payment(BaseModel):
 class ProductQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=100)
-    min_price: int = Field(default=0, ge=0)
-    max_price: int = Field(default=1_000_000, ge=0)
+    min_price: int = Field(default=0, ge=0, le=SQLITE_MAX_INT)
+    max_price: int = Field(default=1_000_000, ge=0, le=SQLITE_MAX_INT)
     limit: int = Field(default=10, ge=1, le=50)
 
 
