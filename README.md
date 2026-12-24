@@ -227,12 +227,14 @@ and a real Redis, and checks the promises after each one. A failure prints the s
 history from which no step can be dropped.
 
 CI plays 5,000 histories per store, once with a provider that answers late and once with the
-charge of this app. The longer run of 2026-12-24 found no broken promise:
+charge of this app. The
+[longer run of 2026-12-24](https://github.com/foxfordkz-cyber/break-my-backend/actions/runs/51535565616)
+found no broken promise:
 
 | Store | Histories | Payments | Replays | Second charges, all in a case that PROMISES.md names | Time |
 | --- | --- | --- | --- | --- | --- |
-| memory | 100,000 | 186,577 | 211,743 | 30,865 | 22 s |
-| redis | 100,000 | 186,187 | 172,372 | 30,226 | 472 s |
+| memory | 100,000 | 186,577 | 211,743 | 30,865 | 21 s |
+| redis | 100,000 | 186,187 | 172,372 | 30,226 | 436 s |
 
 Nearly all of those second charges come after the hour of the key or after the store lost its
 data; the histories cause both often on purpose. A search that finds nothing proves little by
