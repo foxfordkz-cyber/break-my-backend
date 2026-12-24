@@ -265,7 +265,8 @@ class RedisIdempotencyStore:
             max_keys_per_client,
         )
         self._lease_ms, self._poll_s = int(lease_s * 1000), poll_s
-        self._save_waits_s, self._save_limit_s = save_waits_s, lease_s / 3
+        # The claim's answer, the charge and the save may take a third of the lease each.
+        self._save_waits_s, self._step_limit_s = save_waits_s, lease_s / 3
         self._claim = redis.register_script(CLAIM)
         self._complete = redis.register_script(COMPLETE)
         self._abort = redis.register_script(ABORT)
@@ -284,7 +285,9 @@ class RedisIdempotencyStore:
         """Return (body, replayed). Raise KeyReused or TooManyKeys."""
         member = json.dumps([client, idempotency_key])  # no separator an IPv6 address could fake
         owner = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
         while True:
+            asked_at = loop.time()
             outcome, *rest = await self._claim(
                 args=[
                     _t(self._clock()),
@@ -299,7 +302,12 @@ class RedisIdempotencyStore:
                 ]
             )
             if outcome == "claimed":
-                break
+                if loop.time() - asked_at < self._step_limit_s:
+                    break
+                # This process stood still for so long that the lease may be over and the key
+                # may belong to somebody else. Give the claim back and ask again.
+                await self._abort(args=[self._prefix, member, owner])
+                continue
             if outcome == "replay":
                 body: dict[str, Any] = json.loads(rest[0])
                 return body, True
@@ -355,7 +363,7 @@ class RedisIdempotencyStore:
         Repeating COMPLETE is safe: once it has run, the record has no owner and a second
         run changes nothing. All tries together end well inside the lease.
         """
-        async with asyncio.timeout(self._save_limit_s):
+        async with asyncio.timeout(self._step_limit_s):
             for wait in self._save_waits_s:
                 try:
                     await self._complete(args=args)

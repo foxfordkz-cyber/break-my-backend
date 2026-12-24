@@ -97,3 +97,27 @@ async def test_an_old_index_entry_does_not_delete_a_new_claim(
     await store.run("c", "k", "fp", charge)
     await redis_client.delete(record)  # the hour is over in Redis, not yet by the app's clock
     assert await store.run("c", "k", "fp", slow_charge) == ({}, False)
+
+
+@only_redis
+async def test_a_claim_whose_answer_came_too_late_does_not_charge(
+    redis_client: Redis, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prefix = fresh_prefix()
+    late = RedisIdempotencyStore(redis_client, prefix, 3600, 10, 10, clock, lease_s=0.15)
+    other = RedisIdempotencyStore(redis_client, prefix, 3600, 10, 10, clock)
+    claim, charges = late._claim, 0
+
+    async def charge() -> dict[str, Any]:
+        nonlocal charges
+        charges += 1
+        return {"charge": charges}
+
+    async def standing_still(**kwargs: Any) -> Any:
+        monkeypatch.setattr(late, "_claim", claim)  # only the first answer is late
+        answer = await claim(**kwargs)
+        assert await other.run("c", "k", "fp", charge) == ({"charge": 1}, False)  # lease is over
+        return answer
+
+    monkeypatch.setattr(late, "_claim", standing_still)
+    assert await late.run("c", "k", "fp", charge) == ({"charge": 1}, True)
