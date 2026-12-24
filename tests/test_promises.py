@@ -75,3 +75,25 @@ async def test_a_charge_that_outlived_its_lease_is_still_saved(
 
     assert await store.run("c", "k", "fp", charge) == ({"ok": True}, False)
     assert await store.run("c", "k", "fp", charge) == ({"ok": True}, True)
+
+
+@only_redis
+async def test_an_old_index_entry_does_not_delete_a_new_claim(
+    redis_client: Redis, clock: FakeClock
+) -> None:
+    prefix = fresh_prefix()
+    store = RedisIdempotencyStore(redis_client, prefix, 3600, 10, 10, clock)
+    record = f"{prefix}idem:{json.dumps(['c', 'k'])}"
+
+    async def charge() -> dict[str, Any]:
+        return {}
+
+    async def slow_charge() -> dict[str, Any]:
+        clock.advance(3600)  # by now the first payment is an hour old for the app too
+        await store.run("another client", "k", "fp", charge)
+        assert await redis_client.exists(record)  # or a repeat would charge at the same time
+        return {}
+
+    await store.run("c", "k", "fp", charge)
+    await redis_client.delete(record)  # the hour is over in Redis, not yet by the app's clock
+    assert await store.run("c", "k", "fp", slow_charge) == ({}, False)

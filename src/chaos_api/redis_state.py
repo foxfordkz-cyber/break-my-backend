@@ -86,6 +86,9 @@ if redis.call('ZCARD', per_client) >= cap then
   end
   if redis.call('ZCARD', per_client) >= cap then return {'too_many'} end
 end
+-- Redis time and the app's clock differ a little, so an old index entry can outlive its record.
+-- Left there, it would soon count as expired and take this claim with it.
+redis.call('ZREM', prefix .. 'idem:done', member)  -- an old entry
 -- SET NX is the claim. The lease frees the key if this worker dies mid-charge.
 local value = cjson.encode({state = 'pending', owner = owner})
 redis.call('SET', record, value, 'NX', 'PX', lease_ms)
