@@ -1,9 +1,13 @@
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Callable
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
-from conftest import FakeClock
+from chaos_api import main
+
+from conftest import FakeClock, client_for
 
 pytestmark = pytest.mark.anyio
 
@@ -92,3 +96,93 @@ async def test_rejections_keep_cors_headers(client: httpx.AsyncClient) -> None:
     r = await client.post("/chaos/query", content=b"{}", headers={**origin, "Content-Type": "x/y"})
     assert r.status_code == 415
     assert r.headers["access-control-allow-origin"] == origin["Origin"]
+
+
+UNPRINTABLE = {
+    "nan": '{"amount": NaN, "currency": "KZT"}',
+    "infinity": '{"amount": 1e999, "currency": "KZT"}',
+    "half a surrogate pair": r'{"amount": 1, "currency": "\ud800"}',
+    "in a key": r'{"amount": 1, "currency": "KZT", "\ud800": 1}',
+    "1,500 nested lists": '{"amount": ' + "[" * 1500 + "]" * 1500 + ', "currency": "KZT"}',
+}
+
+
+@pytest.mark.parametrize("body", UNPRINTABLE.values(), ids=UNPRINTABLE.keys())
+async def test_input_that_json_cannot_repeat_is_still_422(
+    client: httpx.AsyncClient, body: str
+) -> None:
+    # A 422 repeats the bad input. json.loads accepts these, but they can't be written into the
+    # answer, so the error about the error was a 500 with a traceback in the log.
+    r = await client.post("/chaos/pay", content=body, headers=PAY)
+    assert r.status_code == 422
+    (error,) = r.json()["detail"]
+    assert error["loc"][0] == "body"
+    assert error["msg"]
+
+
+async def test_other_validation_errors_still_repeat_the_input(client: httpx.AsyncClient) -> None:
+    body = {"amount": -5, "currency": "KZT"}
+    r = await client.post("/chaos/pay", json=body, headers=PAY)
+    assert r.status_code == 422
+    assert r.json()["detail"][0]["input"] == -5
+
+
+@pytest.mark.parametrize("sent_first", [b"", b'{"amount": 5000, '], ids=["nothing", "half"])
+async def test_body_that_never_arrives_is_408(
+    make_app: Callable[..., FastAPI], sent_first: bytes
+) -> None:
+    # The request held a task and a connection for as long as the client liked: the size of a
+    # body was limited, the time was not.
+    async def stalls() -> AsyncIterator[bytes]:
+        yield sent_first
+        await asyncio.Event().wait()
+
+    app = make_app(max_body_s=0.05)
+    async with asyncio.timeout(5), client_for(app) as c:
+        r = await c.post("/chaos/pay", content=stalls(), headers=PAY)
+    assert r.status_code == 408
+    assert r.json() == {"detail": "Request body did not arrive within 0.05 s"}
+    assert r.headers["connection"] == "close"  # the rest of the body must not become a request
+    assert app.state.chaos.payments_executed == 0
+
+
+async def test_a_dripping_body_gets_no_new_time_with_every_byte(
+    make_app: Callable[..., FastAPI],
+) -> None:
+    async def drips() -> AsyncIterator[bytes]:
+        while True:
+            yield b" "
+            await asyncio.sleep(0.01)
+
+    async with asyncio.timeout(5), client_for(make_app(max_body_s=0.1)) as c:
+        r = await c.post("/chaos/query", content=drips(), headers=JSON)
+    assert r.status_code == 408
+
+
+async def test_the_time_limit_ends_with_the_body(
+    make_app: Callable[..., FastAPI], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only the client is on the clock: an upstream that is slower than the limit is no 408.
+    async def slow_upstream(*_: object) -> None:
+        await asyncio.sleep(0.2)
+
+    monkeypatch.setattr(main, "simulated_upstream", slow_upstream)
+    async with client_for(make_app(max_body_s=0.05)) as c:
+        r = await c.post("/chaos/upstream", json={})
+    assert r.status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("behind_proxy", "location"),
+    [("CF-Connecting-IP", "https://test/health"), ("", "http://test/health")],
+    ids=["behind a proxy", "no proxy"],
+)
+async def test_redirects_keep_https_only_behind_a_proxy(
+    make_app: Callable[..., FastAPI], behind_proxy: str, location: str
+) -> None:
+    # The proxy ends TLS, so the app sees http. uvicorn no longer reads X-Forwarded-Proto.
+    app = make_app(client_ip_header=behind_proxy)
+    async with client_for(app) as c:
+        r = await c.get("/health/", headers={"X-Forwarded-Proto": "https"})
+    assert r.status_code == 307
+    assert r.headers["location"] == location

@@ -114,7 +114,7 @@ easiest endpoint to spread out.
 each closed after 60 s. The response object frees the slot, not only the event generator:
 a generator that never started, or that is suspended when the client vanishes, doesn't run
 its own cleanup in time. As a backstop, a slot whose deadline passed is reclaimed on the
-next connect.
+next connect, and a stream whose client reads nothing is cut off a few seconds after that.
 
 **Rejected: WebSockets.** The data only flows one way, and SSE is plain HTTP that proxies
 and `curl -N` handle. Polling was rejected because it turns one connection into a request

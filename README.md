@@ -67,7 +67,7 @@ Needs [uv](https://docs.astral.sh/uv/).
 ```bash
 git clone https://github.com/foxfordkz-cyber/break-my-backend && cd break-my-backend
 uv sync
-uv run uvicorn chaos_api.main:app --reload   # keeps running on http://127.0.0.1:8000
+uv run uvicorn chaos_api.main:app --reload --no-proxy-headers   # keeps running on http://127.0.0.1:8000
 ```
 
 The checks, in a second terminal:
@@ -93,6 +93,13 @@ needs no Redis and no trace collector, and loads neither client library.
 | `CLIENT_IP_HEADER` | off, `CF-Connecting-IP` on Render | Header that holds the visitor's address, see "Client IP on Render". |
 | `TRUST_PROXY` | off | `1` reads the client IP from the end of `X-Forwarded-For` when `CLIENT_IP_HEADER` is off. |
 | `DEBUG_CLIENT_IP` | off | `1` adds `GET /debug/client-ip`, see "Client IP on Render". |
+
+uvicorn has a proxy setting of its own: it believes `X-Forwarded-For` from anybody who connects
+from `127.0.0.1`, before the app sees the request. With `TRUST_PROXY` off a forged header then still
+gives a new rate-limit bucket and a new set of payment keys. The Dockerfile starts uvicorn with
+`--no-proxy-headers`, and so does "Run locally". Keep that flag in a command of your own.
+The app itself reads `X-Forwarded-Proto`, for the address of a redirect, and only when `TRUST_PROXY`
+or `CLIENT_IP_HEADER` says that there is a proxy.
 
 ## State backends
 
@@ -131,10 +138,17 @@ read its rejections:
 - **Body size.** A body over 8 KiB is `413`. It is checked against `Content-Length` first
   and then counted as it arrives, so a chunked upload with no length is capped too. The
   largest real body is under 200 bytes.
+- **Body time.** The body has 10 s to arrive completely, then the answer is `408` and the
+  connection is closed. uvicorn has no such limit: before this one, 200 clients that sent the
+  headers and one byte still held 200 requests after 25 s. Slow headers are not covered, see
+  "Limits and trade-offs".
 - **Content type.** `POST /chaos/upstream`, `/chaos/pay` and `/chaos/query` take only
   `application/json` (a `charset` parameter is fine). Anything else, or no `Content-Type`
   at all, is `415`; before this it was a `422` from validation. `POST /chaos/rate-limit`
   takes no body and still accepts an empty `POST`.
+- **Input that JSON cannot write back.** A `422` repeats the bad input. `NaN`, `Infinity`, half
+  a surrogate pair or a thousand nested lists can be read but not written, so for these the
+  `422` names the field and leaves the input out.
 - **Headers on every response.** `X-Content-Type-Options: nosniff`,
   `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
   `Strict-Transport-Security: max-age=31536000`, and
@@ -296,6 +310,11 @@ the slot when the response ends, whatever the reason. The leak depends on how th
 reports a lost client: uvicorn unblocks a stuck `send` itself, and the old code did not leak
 there when a client stopped reading, filled the write buffer and reset the connection.
 
+A client that stops reading and stays connected is another case. The write never completes, so
+the stream never got to its own 60 s check, while its slot was given to the next client: the cap
+counted 20 streams and more could run. Such a stream is now cut off after 66 s. The connection
+and its unread bytes stay with uvicorn until the client leaves, see "Limits and trade-offs".
+
 ### Load test
 
 `loadtest/locustfile.py` (Locust is a dev dependency only) has three scenarios: ten
@@ -426,6 +445,10 @@ GET /health  PASS    200 {'status': 'ok'}
   networks. Many people behind one NAT share those 50 keys.
 - **Client IP.** The limits are only as good as the address behind them; see "Client IP on
   Render". Everyone behind one NAT counts as one visitor.
+- **Slow headers and unread answers.** uvicorn has no time limit for a client that never finishes
+  its request headers, or that asks for many answers on one connection and reads none of them. Both
+  keep a connection, the second also a waiting request and about 64 KiB of answers. The app can't
+  close a connection, so the proxy in front has to.
 - **Streams are not capped per IP.** One client can open all 20 SSE slots. Each slot
   frees itself after 60 s, but a client that keeps reconnecting can keep them busy. The
   fix would be a small per-IP stream limit; it isn't added because a blocked stream is

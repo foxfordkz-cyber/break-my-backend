@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from opentelemetry import trace
@@ -36,6 +38,7 @@ if TYPE_CHECKING:
 PORTFOLIO_ORIGIN = "https://foxfordkz-cyber.github.io"
 LOCALHOST_ORIGIN = r"http://localhost(:\d+)?"  # Starlette full-matches this regex
 JSON_PATHS = frozenset({"/chaos/upstream", "/chaos/pay", "/chaos/query"})  # take a JSON body
+SQLITE_MAX_INT = 2**63 - 1  # a bigger bound parameter is an OverflowError
 
 PRODUCTS = [
     ("USB-C cable", 1990),
@@ -60,6 +63,7 @@ class Settings:
     max_streams: int = 20
     stream_ttl_s: float = 60.0
     stream_interval_s: float = 1.0
+    stream_write_grace_s: float = 5.0  # for the last events of a stream whose client reads slowly
     upstream_timeout_s: float = 2.0
     # Set TRUST_PROXY=1 only behind a proxy that appends the client IP to X-Forwarded-For.
     trust_proxy: bool = field(default_factory=lambda: os.getenv("TRUST_PROXY") == "1")
@@ -76,6 +80,8 @@ class Settings:
     debug_client_ip: bool = field(default_factory=lambda: os.getenv("DEBUG_CLIENT_IP") == "1")
     # The largest real body is under 200 bytes; anything far bigger is an attack or a bug.
     max_body_bytes: int = 8192
+    # And it has to arrive in this time, so nobody can hold a request open by not finishing it.
+    max_body_s: float = 10.0
     # none (default), console or otlp; see tracing.py.
     traces_exporter: str = field(default_factory=lambda: os.getenv("OTEL_TRACES_EXPORTER", "none"))
     # memory (default): one process, one worker. redis: state shared by every worker.
@@ -105,8 +111,8 @@ class Payment(BaseModel):
 class ProductQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=100)
-    min_price: int = Field(default=0, ge=0)
-    max_price: int = Field(default=1_000_000, ge=0)
+    min_price: int = Field(default=0, ge=0, le=SQLITE_MAX_INT)
+    max_price: int = Field(default=1_000_000, ge=0, le=SQLITE_MAX_INT)
     limit: int = Field(default=10, ge=1, le=50)
 
 
@@ -143,18 +149,32 @@ class SlotStreamingResponse(StreamingResponse):
     are being written, the generator never starts and its `finally` never runs; if the
     client is gone while an event is being written, the suspended generator is closed only
     whenever the garbage collector finds it. Either way the slot stayed taken.
+
+    `max_s` ends a stream that can't end itself: the generator looks at its deadline only between
+    two writes, and a write to a client that stays connected but reads nothing never completes.
     """
 
     def __init__(
-        self, events: AsyncGenerator[str, None], release: Callable[[], None], **kwargs: Any
+        self,
+        events: AsyncGenerator[str, None],
+        release: Callable[[], None],
+        max_s: float,
+        **kwargs: Any,
     ) -> None:
         super().__init__(events, **kwargs)
         self.events = events
         self.release = release
+        self.max_s = max_s
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        limit = asyncio.timeout(self.max_s)
         try:
-            await super().__call__(scope, receive, send)
+            async with limit:
+                await super().__call__(scope, receive, send)
+        except TimeoutError:
+            if not limit.expired():
+                raise
+            # Nobody reads, so there is nobody to tell. The rest is up to the server.
         finally:
             self.release()
             await self.events.aclose()  # run the generator's cleanup now, not at GC
@@ -298,7 +318,13 @@ def create_app(
     app.state.chaos = chaos
     app.state.redis = redis
     # Innermost, so CORS headers still reach a browser that gets a 413 or 415.
-    app.add_middleware(Guard, max_body_bytes=s.max_body_bytes, json_paths=JSON_PATHS)
+    app.add_middleware(
+        Guard,
+        max_body_bytes=s.max_body_bytes,
+        max_body_s=s.max_body_s,
+        json_paths=JSON_PATHS,
+        behind_proxy=s.trust_proxy or bool(s.client_ip_header),
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[PORTFOLIO_ORIGIN],
@@ -315,6 +341,19 @@ def create_app(
     if not isinstance(provider, trace.NoOpTracerProvider):
         app.add_middleware(TraceRequests, tracer=tracer)
     app.add_middleware(Observe, metrics=chaos.metrics)  # added last, so it wraps CORS too
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError) -> Response:
+        try:
+            return await request_validation_exception_handler(request, exc)
+        except (ValueError, RecursionError):
+            # FastAPI's 422 repeats the input, but json.loads accepts more than JSONResponse can
+            # write: NaN, Infinity, half a surrogate pair, a thousand nested lists. Leave the
+            # input out then; json.dumps writes ASCII only, so any key name in `loc` is safe.
+            errors = [{k: e[k] for k in ("type", "loc", "msg")} for e in exc.errors()]
+            return Response(
+                json.dumps({"detail": errors}), status_code=422, media_type="application/json"
+            )
 
     # Every handler is `async def` on purpose: they run on the event loop thread, so the
     # plain dicts in `chaos` are never touched by two threads at once.
@@ -489,6 +528,7 @@ def create_app(
         return SlotStreamingResponse(
             events(),
             release,
+            max_s=s.stream_ttl_s + s.stream_interval_s + s.stream_write_grace_s,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache"},
         )

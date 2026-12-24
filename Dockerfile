@@ -20,4 +20,6 @@ USER app
 EXPOSE 8000
 # One worker on purpose: with the default STATE_BACKEND=memory, state lives in process memory.
 # The app writes its own JSON access line, so uvicorn's plain-text one is turned off.
-CMD ["sh", "-c", "exec /app/.venv/bin/uvicorn chaos_api.main:app --host 0.0.0.0 --port ${PORT} --workers 1 --no-access-log"]
+# Only the app decides which proxy header to believe (TRUST_PROXY, CLIENT_IP_HEADER). uvicorn would
+# also take X-Forwarded-For from anybody who connects from 127.0.0.1.
+CMD ["sh", "-c", "exec /app/.venv/bin/uvicorn chaos_api.main:app --host 0.0.0.0 --port ${PORT} --workers 1 --no-access-log --no-proxy-headers"]

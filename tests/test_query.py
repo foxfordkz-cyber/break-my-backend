@@ -49,3 +49,21 @@ async def test_bad_shape_is_422(client: httpx.AsyncClient, body: dict[str, objec
 async def test_contradictory_input_is_400(client: httpx.AsyncClient) -> None:
     r = await search(client, name="a", min_price=500, max_price=100)
     assert r.status_code == 400
+
+
+SQLITE_MAX = 2**63 - 1
+
+
+@pytest.mark.parametrize("field", ["min_price", "max_price"])
+async def test_prices_too_big_for_sqlite_are_422(client: httpx.AsyncClient, field: str) -> None:
+    # Python integers have no upper end, SQLite integers do: this was an OverflowError and a 500.
+    prices = {"max_price": SQLITE_MAX, field: SQLITE_MAX + 1}
+    r = await search(client, name="lamp", **prices)
+    assert r.status_code == 422
+    assert r.json()["detail"][0]["loc"] == ["body", field]
+
+
+async def test_the_biggest_sqlite_price_still_works(client: httpx.AsyncClient) -> None:
+    r = await search(client, name="lamp", max_price=SQLITE_MAX)
+    assert r.status_code == 200
+    assert [row["name"] for row in r.json()["rows"]] == ["Desk lamp"]
