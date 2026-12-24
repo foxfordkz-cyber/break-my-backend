@@ -216,6 +216,50 @@ slow upstream, duplicate requests, clock skew), what the service does, and the t
 proves it. The simulated upstream is cancelled after `upstream_timeout_s` (2 s by default);
 a timeout returns `504` and counts as a breaker failure, like a `502`.
 
+### Random histories
+
+[docs/PROMISES.md](docs/PROMISES.md) says what `/chaos/pay` promises (at most one charge, the
+same answer for a repeat, no key blocked for ever, no answer of another client) and when one
+charge can still become two. `tests/histories.py` tries to break these promises. It builds
+histories from requests, repeats, cancels at any await, workers that die or stand still, lost
+connections, clock jumps and ended leases, plays them in virtual time against the memory store
+and a real Redis, and checks the promises after each one. A failure prints the seed and a
+history from which no step can be dropped.
+
+CI plays 5,000 histories per store, once with a provider that answers late and once with the
+charge of this app. The longer run of 2026-12-24 found no broken promise:
+
+| Store | Histories | Payments | Replays | Second charges, all in a case that PROMISES.md names | Time |
+| --- | --- | --- | --- | --- | --- |
+| memory | 100,000 | 186,577 | 211,743 | 30,865 | 22 s |
+| redis | 100,000 | 186,187 | 172,372 | 30,226 | 472 s |
+
+Nearly all of those second charges come after the hour of the key or after the store lost its
+data; the histories cause both often on purpose. A search that finds nothing proves little by
+itself, so `tests/test_histories.py` puts seven repaired faults back, one at a time, and the same
+search has to find each of them:
+
+| Fault | Found after | Steps |
+| --- | --- | --- |
+| The save was cancelled together with the request (pull request 17) | 227 histories | 5 |
+| A dead worker kept a place in its client's 50 keys (pull request 17) | 129 | 4 |
+| The charge was cancelled together with the request | 127 | 4 |
+| The save was refused because the lease was over, although the key was free | 87 | 4 |
+| A worker charged on a claim whose lease was over | 1,176 | 4 |
+| An old index entry deleted a new claim | 1,955 | 5 |
+| A lost key was not written into the log | 50 | 5 |
+
+The middle four were unknown before; the histories found the first three of them, and the old
+index entry was seen while reading the script and then found by the search.
+
+```bash
+uv run python tests/histories.py --backend memory --first 5000 --count 100000
+REDIS_URL=redis://localhost:6379/0 uv run python tests/histories.py --backend redis --first 5000 --count 100000
+uv run python tests/histories.py --first SEED --count 1   # one history again
+```
+
+The same long run can be started by hand in GitHub Actions: workflow `ci`, "Run workflow".
+
 ### SSE slots come back
 
 The stream cap is only useful if a slot is returned when a stream ends, however it ends.

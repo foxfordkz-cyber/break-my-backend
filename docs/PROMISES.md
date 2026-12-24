@@ -43,5 +43,7 @@ an error the key is free, and a repeat charges. A timeout of a real provider is 
 - The connection inside redis-py. The scripts run in a real Redis, but the test puts its own
   waiting points around each call: before Redis runs it and before the answer arrives.
 - The limit of 10,000 keys. The histories use at most four keys.
+- A save whose four tries all fail. The checker would accept a second charge then, but no history of
+  the long run got there. `tests/test_redis_save.py` tests that case directly.
 - More than two workers, and Redis with replicas.
 - The HTTP layer. `tests/test_pay.py` and `tests/test_workers.py` send real requests.
