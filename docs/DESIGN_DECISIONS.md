@@ -64,11 +64,12 @@ one region's network problem stop calls from every region.
 
 ## `POST /chaos/pay`
 
-**Decision.** An `Idempotency-Key` header is required. The key is scoped by client IP, each
-key has its own `asyncio.Lock` (with Redis, a `SET NX` claim), the payload is fingerprinted
-with SHA-256, and the result is stored for 1 hour. A different payload under the same key
-is `409`. A failed charge is not stored, so a retry charges normally. Memory is bounded:
-10,000 records in total and 50 live keys per client IP.
+**Decision.** An `Idempotency-Key` header is required. The key is scoped by client IP
+(IPv6: by `/64`), each key has at most one charge task (with Redis, a `SET NX` claim), the
+payload is fingerprinted with SHA-256, and the result is stored for 1 hour. A different payload
+under the same key is `409`. A failed charge is not stored, so a retry charges normally. A charge
+that has started is finished and stored even if its request is cancelled ([promises](PROMISES.md)).
+Memory is bounded: 10,000 records in total and 50 live keys per client IP.
 
 **Rejected: deduplicating by payload alone.** Two honest payments of the same amount would
 merge into one. A unique constraint checked after the charge was rejected because the

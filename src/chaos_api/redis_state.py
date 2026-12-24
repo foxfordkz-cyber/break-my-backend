@@ -8,6 +8,7 @@ Lua reads keys it builds from the prefix, which needs a single Redis, not a clus
 
 import asyncio
 import json
+import logging
 import math
 import uuid
 from collections.abc import Awaitable, Callable
@@ -20,6 +21,8 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 from .breaker import CircuitOpen, State
 from .idempotency import KeyReused, TooManyKeys
 from .ratelimit import Decision
+
+payment_log = logging.getLogger("chaos_api.payments")
 
 TOKEN_BUCKET = """
 local capacity, rate, now = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
@@ -86,6 +89,9 @@ if redis.call('ZCARD', per_client) >= cap then
   end
   if redis.call('ZCARD', per_client) >= cap then return {'too_many'} end
 end
+-- Redis time and the app's clock differ a little, so an old index entry can outlive its record.
+-- Left there, it would soon count as expired and take this claim with it.
+redis.call('ZREM', prefix .. 'idem:done', member)  -- an old entry
 -- SET NX is the claim. The lease frees the key if this worker dies mid-charge.
 local value = cjson.encode({state = 'pending', owner = owner})
 redis.call('SET', record, value, 'NX', 'PX', lease_ms)
@@ -103,8 +109,12 @@ local max_keys = tonumber(ARGV[4])
 local prefix, member, fingerprint, body = ARGV[5], ARGV[6], ARGV[7], ARGV[8]
 local record = prefix .. 'idem:' .. member
 local raw = redis.call('GET', record)
-if not raw or cjson.decode(raw).owner ~= owner then return 0 end
-local value = cjson.encode({state = 'done', fingerprint = fingerprint, body = body})
+-- No record at all: the lease ended, and nobody has taken the key since. The money has moved,
+-- so the result is saved anyway; without it the next repeat would charge again.
+if raw and cjson.decode(raw).owner ~= owner then return 0 end
+-- The owner stays in the record, so that a save that ran twice is not taken for a lost key.
+local value = cjson.encode(
+  {state = 'done', owner = owner, fingerprint = fingerprint, body = body})
 redis.call('SET', record, value, 'PX', ttl_ms)
 redis.call('ZADD', prefix .. 'idem:done', now, member)
 local per_client = prefix .. 'idem:client:' .. cjson.decode(member)[1]
@@ -260,11 +270,12 @@ class RedisIdempotencyStore:
             max_keys_per_client,
         )
         self._lease_ms, self._poll_s = int(lease_s * 1000), poll_s
-        self._save_waits_s, self._save_limit_s = save_waits_s, lease_s / 3
+        # The claim's answer, the charge and the save may take a third of the lease each.
+        self._save_waits_s, self._step_limit_s = save_waits_s, lease_s / 3
         self._claim = redis.register_script(CLAIM)
         self._complete = redis.register_script(COMPLETE)
         self._abort = redis.register_script(ABORT)
-        self._pending_saves: set[asyncio.Task[None]] = set()
+        self._running: set[asyncio.Task[dict[str, Any]]] = set()
 
     async def size(self) -> int:
         return int(await self._redis.zcard(self._prefix + "idem:done"))
@@ -279,7 +290,9 @@ class RedisIdempotencyStore:
         """Return (body, replayed). Raise KeyReused or TooManyKeys."""
         member = json.dumps([client, idempotency_key])  # no separator an IPv6 address could fake
         owner = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
         while True:
+            asked_at = loop.time()
             outcome, *rest = await self._claim(
                 args=[
                     _t(self._clock()),
@@ -294,7 +307,12 @@ class RedisIdempotencyStore:
                 ]
             )
             if outcome == "claimed":
-                break
+                if loop.time() - asked_at < self._step_limit_s:
+                    break
+                # This process stood still for so long that the lease may be over and the key
+                # may belong to somebody else. Give the claim back and ask again.
+                await self._abort(args=[self._prefix, member, owner])
+                continue
             if outcome == "replay":
                 body: dict[str, Any] = json.loads(rest[0])
                 return body, True
@@ -303,52 +321,71 @@ class RedisIdempotencyStore:
             if outcome == "too_many":
                 raise TooManyKeys(client)
             await asyncio.sleep(self._poll_s)  # pending: another request is charging this key
+        charge = asyncio.create_task(self._charge(member, owner, fingerprint, handler))
+        self._running.add(charge)  # the event loop itself keeps only a weak reference
+        charge.add_done_callback(self._running.discard)
+        return await asyncio.shield(charge), False
+
+    async def _charge(
+        self,
+        member: str,
+        owner: str,
+        fingerprint: str,
+        handler: Callable[[], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Charge and save the result. A task of its own, so it goes on when the request is
+        cancelled: the money may have moved already, and a retry has to find the result."""
         try:
             body = await handler()
-        except BaseException:
-            # Nothing is stored, so a retry runs again. Shielded: this also runs on cancel.
-            await asyncio.shield(self._abort(args=[self._prefix, member, owner]))
+        except Exception:
+            # The charge failed, so nothing is stored and a retry runs again. This does not catch
+            # a cancel, which here means that the worker stops: then nobody knows whether the
+            # money moved, and the key stays taken until the lease ends.
+            await self._abort(args=[self._prefix, member, owner])
             raise
-        save_args: list[str | int] = [
-            _t(self._clock()),
-            math.ceil(self._ttl_s * 1000),
-            owner,
-            self._max_keys,
-            self._prefix,
-            member,
-            fingerprint,
-            json.dumps(body),
-        ]
-        save_task = asyncio.create_task(self._save(save_args))
-        try:
-            await asyncio.shield(save_task)
-        except asyncio.CancelledError:
-            # The charge already ran; let the save finish so a retry replays instead of charging
-            # twice. Keep a strong reference until done and retrieve any background error.
-            self._pending_saves.add(save_task)
-            save_task.add_done_callback(self._finish_background_save)
-            raise
-        return body, False
+        await self._save(
+            [
+                _t(self._clock()),
+                math.ceil(self._ttl_s * 1000),
+                owner,
+                self._max_keys,
+                self._prefix,
+                member,
+                fingerprint,
+                json.dumps(body),
+            ]
+        )
+        return body
 
-    def _finish_background_save(self, task: asyncio.Task[None]) -> None:
-        self._pending_saves.discard(task)
-        if not task.cancelled():
-            task.exception()
+    async def drain(self) -> None:
+        """Wait for the charges that are under way, also those whose request is gone."""
+        if self._running:
+            await asyncio.wait(self._running)
 
     async def _save(self, args: list[str | int]) -> None:
         """Store a finished charge. The money has moved, so a lost connection is retried.
 
-        Repeating COMPLETE is safe: once it has run, the record has no owner and a second
-        run changes nothing. All tries together end well inside the lease.
+        Repeating COMPLETE is safe: a second run by the same owner writes the same record.
+        All tries together end well inside the lease.
         """
-        async with asyncio.timeout(self._save_limit_s):
+        async with asyncio.timeout(self._step_limit_s):
             for wait in self._save_waits_s:
                 try:
-                    await self._complete(args=args)
+                    self._check_saved(await self._complete(args=args), args)
                     return
                 except (RedisConnectionError, RedisTimeoutError):
                     await asyncio.sleep(wait)
-            await self._complete(args=args)  # the last try reports the error
+            self._check_saved(await self._complete(args=args), args)  # raises on the last try
+
+    def _check_saved(self, saved: int, args: list[str | int]) -> None:
+        """Another request took the key before the save, so the client may be charged twice.
+
+        Nothing here can undo that, but it must not pass unseen: a double charge looks like two
+        normal 201s. The line has the payment and neither the key nor the client's address.
+        """
+        if not saved:
+            message = "charged, but another request had taken the key: possible double charge"
+            payment_log.error(json.dumps({"error": message, "payment": json.loads(str(args[-1]))}))
 
 
 class RedisCircuitBreaker:

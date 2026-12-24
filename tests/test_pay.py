@@ -124,7 +124,7 @@ async def test_failed_handler_is_not_stored_and_frees_the_lock(
         await store.run("c", "k", "fp", boom)
     assert await store.size() == 0
     if isinstance(store, IdempotencyStore):
-        assert store._locks == {}
+        assert store._running == {}
     # The retry runs again instead of waiting, and the failed try freed its slot in the cap.
     assert await asyncio.wait_for(store.run("c", "k", "fp", ok), 1) == ({"ok": True}, False)
 
@@ -142,6 +142,32 @@ async def test_flood_from_one_ip_cannot_evict_another_clients_record(
     assert retry.status_code == 200  # still a replay, not a second charge
     assert retry.json()["payment_id"] == first.json()["payment_id"]
     assert chaos.payments_executed == 1 + 5
+
+
+async def test_flood_from_one_ipv6_network_cannot_evict_another_clients_record(
+    make_app: Callable[..., FastAPI],
+) -> None:
+    # A visitor usually gets a whole /64, so it can send every request from a new address.
+    app = make_app(max_idempotency_keys=20, max_idempotency_keys_per_client=5)
+    statuses = []
+    async with client_for(app, "198.51.100.1") as victim:
+        first = await pay(victim, "victim-key")
+        for n in range(1, 31):
+            async with client_for(app, f"2001:db8:0:1::{n:x}") as flood:
+                statuses.append((await pay(flood, f"flood-key-{n:04}")).status_code)
+        retry = await pay(victim, "victim-key")
+    assert statuses == [201] * 5 + [429] * 25
+    assert retry.status_code == 200  # still a replay, not a second charge
+    assert retry.json()["payment_id"] == first.json()["payment_id"]
+
+
+async def test_a_retry_from_a_new_address_of_the_same_ipv6_network_is_a_replay(
+    app: FastAPI,
+) -> None:
+    # Phones and laptops change their IPv6 address by themselves, but stay in their /64.
+    async with client_for(app, "2001:db8:0:1::a") as old, client_for(app, "2001:db8:0:1::b") as new:
+        statuses = [(await pay(c, "same-network-key")).status_code for c in (old, new)]
+    assert statuses == [201, 200]
 
 
 async def test_parallel_fresh_keys_cannot_overshoot_the_per_client_cap(
