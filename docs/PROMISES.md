@@ -13,6 +13,9 @@ ones that its checker accepts.
    not count towards the 50 keys of its client after that.
 4. **No foreign answer.** A client never sees the answer of another client, even with the same key.
 
+A client is one IPv4 address or one IPv6 `/64` network, the same as for the rate limit. Everybody
+behind that address or in that network counts as one client.
+
 ## When one charge can become two
 
 These are limits, not faults. Each of them needs the payment provider's own idempotency key to
@@ -20,7 +23,7 @@ close, because this service cannot know whether the money moved.
 
 | What happens | Why the promise ends there |
 | --- | --- |
-| The key is older than one hour, or more than 10,000 newer ones pushed it out | The answer is deleted on purpose, so that the store stays small. A repeat is a new payment. |
+| The key is older than one hour, or more than 10,000 newer ones pushed it out | The answer is deleted on purpose, so that the store stays small. A repeat is a new payment. One client can hold 50 keys, so 200 clients together can push out everybody else's. |
 | The memory store's process ends | The answers live in that process. Two processes do not know about each other either, so the memory store needs exactly one worker. |
 | Redis loses its data (a restart without persistence, `FLUSHALL`, a failover to a replica that lags) | The claim or the answer is gone, and a key without a record looks new. |
 | A worker dies after the money moved and before the answer is saved | Nobody knows about the charge. The key is free after the 30 s lease. The other choice, a key that stays taken, would break promise 3. |

@@ -199,8 +199,12 @@ def client_ip(request: Request, s: Settings) -> str:
     return _parse_ip(peer) or peer
 
 
-def rate_limit_key(ip: str) -> str:
-    """Bucket IPv6 visitors by /64 subnet so neighbours in one allocation share a bucket."""
+def visitor_key(ip: str) -> str:
+    """One visitor for the rate limit and for payments: an IPv4 address or an IPv6 /64 network.
+
+    An IPv6 visitor gets at least a whole /64. By full address it could fill the payment store
+    alone, and its own retry from a new temporary address would be charged again.
+    """
     try:
         addr = ipaddress.ip_address(ip)
     except ValueError:
@@ -346,7 +350,7 @@ def create_app(
     @app.post("/chaos/rate-limit")
     async def rate_limit(request: Request) -> JSONResponse:
         ip = client_ip(request, s)
-        decision = await chaos.limiter.hit(rate_limit_key(ip))
+        decision = await chaos.limiter.hit(visitor_key(ip))
         trace.get_current_span().set_attribute("chaos.rate_limit.allowed", decision.allowed)
         headers = {"X-RateLimit-Remaining": str(decision.remaining)}
         if not decision.allowed:
@@ -401,7 +405,7 @@ def create_app(
         payment: Payment,
         idempotency_key: Annotated[str, Header(min_length=8, max_length=64)],
     ) -> JSONResponse:
-        client = client_ip(request, s)
+        client = visitor_key(client_ip(request, s))
         fingerprint = hashlib.sha256(payment.model_dump_json().encode()).hexdigest()
 
         async def charge() -> dict[str, Any]:

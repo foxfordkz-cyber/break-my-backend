@@ -8,7 +8,7 @@ headers, and state that lives in the process unless you choose Redis.
 | --- | --- |
 | `POST /chaos/rate-limit` | Per-IP token bucket (5 tokens, +1 token/s). Over the limit you get a real `429` with `Retry-After` and `X-RateLimit-Remaining`. |
 | `POST /chaos/upstream` | Circuit breaker `CLOSED → OPEN → HALF_OPEN → CLOSED`. 3 failures open it, then calls fail fast with `503` for 10 s without touching the upstream; after that one probe decides. Every transition is returned with its timestamp. |
-| `POST /chaos/pay` | `Idempotency-Key` with a per-key `asyncio.Lock`. Twenty identical concurrent requests charge once: one `201`, the rest `200` replays. Same key with a different payload is `409`. One client IP can hold at most 50 live keys (`429` after that), so it can't flood the store and evict other people's records. |
+| `POST /chaos/pay` | One charge per `Idempotency-Key`: copies of a request wait for the one that charges. Twenty identical concurrent requests charge once: one `201`, the rest `200` replays. Same key with a different payload is `409`. One client IP (for IPv6 one `/64` network) can hold at most 50 live keys (`429` after that), so it can't flood the store and evict other people's records. |
 | `POST /chaos/query` | Pydantic v2 validation plus a parameterized query on in-memory SQLite. Wrong shape is `422`, contradictory input (`min_price > max_price`) is `400`, and injection strings come back as plain data with zero rows. The response shows the constant SQL and the bound parameters. |
 | `GET /chaos/metrics/stream` | Server-Sent Events of the service's own state. At most 20 streams at once (the 21st gets `503` + `Retry-After`) and each stream closes after 60 s, so idle tabs can't pin a small instance forever. |
 | `GET /health` | Liveness check for the platform. |
@@ -90,7 +90,7 @@ needs no Redis and no trace collector, and loads neither client library.
 | | `memory` (default) | `redis` |
 | --- | --- | --- |
 | Token bucket | dict + LRU | one Lua script per hit: refill, take, LRU cap, atomically |
-| Idempotency | dict + `asyncio.Lock` per key | Lua: `SET NX` claims the key, a per-client sorted set enforces the 50-key cap, others poll until the result is stored |
+| Idempotency | dict + one charge task per key, others wait for it | Lua: `SET NX` claims the key, a per-client sorted set enforces the 50-key cap, others poll until the result is stored |
 | Breaker | object + `asyncio.Lock` | a hash and a transition list, changed only inside Lua scripts |
 | Workers | exactly 1 | any number, on any number of hosts |
 
@@ -107,9 +107,10 @@ slot limit (20 per process), and the Prometheus metrics. With Redis the clock is
 time (`time.time()`), because a monotonic clock means nothing in another process, so all
 instances must keep their clocks in sync with NTP. Stream time limits are not shared, so they
 stay on the monotonic clock. A pending payment claim is a 30 s lease: if a worker dies
-mid-charge, the key is free again after 30 s. If the connection drops while a finished charge
-is being saved, saving is tried up to four times within 10 s. Lua scripts build key names
-from the prefix, which needs a single Redis node, not Redis Cluster.
+mid-charge, the key is free again after 30 s. With both backends a charge that has started runs
+to its end when its request is cancelled, and shutdown waits for it. If the connection drops
+while a finished charge is being saved, saving is tried up to four times within 10 s. Lua
+scripts build key names from the prefix, which needs a single Redis node, not Redis Cluster.
 
 ## Security headers and input limits
 
@@ -348,9 +349,11 @@ GET /health  PASS    200 {'status': 'ok'}
   `/chaos/rate-limit`, `/chaos/upstream`, `/chaos/pay` and `/metrics` answer `500` and an
   open SSE stream breaks off; `/chaos/query` and `/health` still answer `200`. There is no
   fallback to memory; one would quietly allow double charges again.
-- **A charge must finish within its 30 s Redis lease.** The lease is not renewed, so a
-  slower charge loses its claim and a retry could charge again. The simulated charge is
-  instant; a real provider call would need a timeout below the lease, or a renewed lease.
+- **With Redis, a charge must finish within 10 s,** a third of its 30 s lease. The lease is not
+  renewed, so a slower charge can lose its claim, and a retry could charge again. The simulated
+  charge is instant. A real provider call would need that limit, and after a timeout only the
+  provider can say whether the money moved. All limits of this kind are in
+  [docs/PROMISES.md](docs/PROMISES.md).
 - **A Redis outage right after a charge can still charge twice.** If all four tries to save
   the result fail, or the worker dies before saving, the client gets no `201` although the
   charge went through. Once the lease ends, a retry with the same key charges again. Only an
@@ -359,9 +362,11 @@ GET /health  PASS    200 {'status': 'ok'}
   dropped). Idempotency records: at most 10,000, each kept for 1 hour, and at most 50 per
   client IP. Breaker history: last 20 transitions. Streams: 20 per process. Redis has the
   same caps, except that streams stay per process.
-- **Idempotency under a flood.** Because of the per-IP cap, one client can't evict anyone
-  else's record. Pushing out records early needs more than 200 IPs that each hold
-  50 live keys. Many people behind one NAT share those 50 keys.
+- **Idempotency under a flood.** The cap of 50 keys counts per IPv4 address or IPv6 `/64`
+  network, so a client with one of them can't evict anyone else's record. Whoever holds 200 of
+  them can: with 50 live keys each they fill the store, the oldest records go, and retries of
+  those payments are charged again. A `/56`, which some providers give to one household, has 256
+  networks. Many people behind one NAT share those 50 keys.
 - **Client IP.** The limits are only as good as the address behind them; see "Client IP on
   Render". Everyone behind one NAT counts as one visitor.
 - **Streams are not capped per IP.** One client can open all 20 SSE slots. Each slot
