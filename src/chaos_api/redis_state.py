@@ -103,7 +103,9 @@ local max_keys = tonumber(ARGV[4])
 local prefix, member, fingerprint, body = ARGV[5], ARGV[6], ARGV[7], ARGV[8]
 local record = prefix .. 'idem:' .. member
 local raw = redis.call('GET', record)
-if not raw or cjson.decode(raw).owner ~= owner then return 0 end
+-- No record at all: the lease ended, and nobody has taken the key since. The money has moved,
+-- so the result is saved anyway; without it the next repeat would charge again.
+if raw and cjson.decode(raw).owner ~= owner then return 0 end
 local value = cjson.encode({state = 'done', fingerprint = fingerprint, body = body})
 redis.call('SET', record, value, 'PX', ttl_ms)
 redis.call('ZADD', prefix .. 'idem:done', now, member)

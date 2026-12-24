@@ -1,15 +1,21 @@
 """One plain test for each fault that tests/test_histories.py found. See docs/PROMISES.md."""
 
 import asyncio
+import json
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
+from redis.asyncio import Redis
 
+from chaos_api.redis_state import RedisIdempotencyStore
 from chaos_api.state import Store
 
+from conftest import FakeClock, fresh_prefix
+
 pytestmark = pytest.mark.anyio
+only_redis = pytest.mark.parametrize("backend", ["redis"], indirect=True)
 
 
 class Provider:
@@ -54,3 +60,18 @@ async def test_shutdown_waits_for_a_charge_whose_request_is_gone(
         await cancel_after_the_money_moved(store, provider)
         asyncio.get_running_loop().call_later(0.01, provider.answer.set)
     assert await store.size() == 1
+
+
+@only_redis
+async def test_a_charge_that_outlived_its_lease_is_still_saved(
+    redis_client: Redis, clock: FakeClock
+) -> None:
+    prefix = fresh_prefix()
+    store = RedisIdempotencyStore(redis_client, prefix, 3600, 10, 10, clock)
+
+    async def charge() -> dict[str, Any]:
+        await redis_client.delete(f"{prefix}idem:{json.dumps(['c', 'k'])}")  # the lease ends
+        return {"ok": True}
+
+    assert await store.run("c", "k", "fp", charge) == ({"ok": True}, False)
+    assert await store.run("c", "k", "fp", charge) == ({"ok": True}, True)
