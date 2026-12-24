@@ -31,6 +31,10 @@ close, because this service cannot know whether the money moved.
 | Redis cannot be reached for all four tries of the save, or for 10 s | The money moved, but the answer could not be stored. The client gets `500`. |
 | The clocks of two workers are more than one hour apart, or a clock jumps ahead by more than an hour | A key's age is measured with the clocks of the workers. To such a clock the key is expired. |
 
+When a slow request finds at its save that another one has taken the key, it writes an error line
+to the log (`chaos_api.payments`) with the payment, because the client may be charged twice and
+both answers look like a normal `201`. The histories check that this line is never missing.
+
 The charge function has one duty of its own: it may raise an error only if no money moved. After
 an error the key is free, and a repeat charges. A timeout of a real provider is not such an error.
 

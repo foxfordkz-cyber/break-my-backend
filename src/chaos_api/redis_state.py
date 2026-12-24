@@ -8,6 +8,7 @@ Lua reads keys it builds from the prefix, which needs a single Redis, not a clus
 
 import asyncio
 import json
+import logging
 import math
 import uuid
 from collections.abc import Awaitable, Callable
@@ -20,6 +21,8 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 from .breaker import CircuitOpen, State
 from .idempotency import KeyReused, TooManyKeys
 from .ratelimit import Decision
+
+payment_log = logging.getLogger("chaos_api.payments")
 
 TOKEN_BUCKET = """
 local capacity, rate, now = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
@@ -109,7 +112,9 @@ local raw = redis.call('GET', record)
 -- No record at all: the lease ended, and nobody has taken the key since. The money has moved,
 -- so the result is saved anyway; without it the next repeat would charge again.
 if raw and cjson.decode(raw).owner ~= owner then return 0 end
-local value = cjson.encode({state = 'done', fingerprint = fingerprint, body = body})
+-- The owner stays in the record, so that a save that ran twice is not taken for a lost key.
+local value = cjson.encode(
+  {state = 'done', owner = owner, fingerprint = fingerprint, body = body})
 redis.call('SET', record, value, 'PX', ttl_ms)
 redis.call('ZADD', prefix .. 'idem:done', now, member)
 local per_client = prefix .. 'idem:client:' .. cjson.decode(member)[1]
@@ -360,17 +365,27 @@ class RedisIdempotencyStore:
     async def _save(self, args: list[str | int]) -> None:
         """Store a finished charge. The money has moved, so a lost connection is retried.
 
-        Repeating COMPLETE is safe: once it has run, the record has no owner and a second
-        run changes nothing. All tries together end well inside the lease.
+        Repeating COMPLETE is safe: a second run by the same owner writes the same record.
+        All tries together end well inside the lease.
         """
         async with asyncio.timeout(self._step_limit_s):
             for wait in self._save_waits_s:
                 try:
-                    await self._complete(args=args)
+                    self._check_saved(await self._complete(args=args), args)
                     return
                 except (RedisConnectionError, RedisTimeoutError):
                     await asyncio.sleep(wait)
-            await self._complete(args=args)  # the last try reports the error
+            self._check_saved(await self._complete(args=args), args)  # raises on the last try
+
+    def _check_saved(self, saved: int, args: list[str | int]) -> None:
+        """Another request took the key before the save, so the client may be charged twice.
+
+        Nothing here can undo that, but it must not pass unseen: a double charge looks like two
+        normal 201s. The line has the payment and neither the key nor the client's address.
+        """
+        if not saved:
+            message = "charged, but another request had taken the key: possible double charge"
+            payment_log.error(json.dumps({"error": message, "payment": json.loads(str(args[-1]))}))
 
 
 class RedisCircuitBreaker:

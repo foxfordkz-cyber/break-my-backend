@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -121,3 +122,47 @@ async def test_a_claim_whose_answer_came_too_late_does_not_charge(
 
     monkeypatch.setattr(late, "_claim", standing_still)
     assert await late.run("c", "k", "fp", charge) == ({"charge": 1}, True)
+
+
+@only_redis
+async def test_a_charge_whose_key_was_taken_is_logged(
+    redis_client: Redis, clock: FakeClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    prefix = fresh_prefix()
+    slow = RedisIdempotencyStore(redis_client, prefix, 3600, 10, 10, clock, lease_s=0.05)
+    other = RedisIdempotencyStore(redis_client, prefix, 3600, 10, 10, clock)
+
+    async def charge() -> dict[str, Any]:
+        return {"payment_id": "second"}
+
+    async def slow_charge() -> dict[str, Any]:
+        await other.run("c", "k", "fp", charge)  # waits until the lease of `slow` is over
+        return {"payment_id": "first"}
+
+    with caplog.at_level(logging.ERROR):
+        assert await slow.run("c", "k", "fp", slow_charge) == ({"payment_id": "first"}, False)
+    [record] = caplog.records
+    assert json.loads(record.getMessage())["payment"] == {"payment_id": "first"}
+
+
+@only_redis
+async def test_a_save_that_ran_twice_is_not_reported_as_a_lost_key(
+    redis_client: Redis,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = RedisIdempotencyStore(redis_client, fresh_prefix(), 3600, 10, 10, clock)
+    complete = store._complete
+
+    async def twice(**kwargs: Any) -> Any:
+        await complete(**kwargs)  # its answer got lost, so the store tries again
+        return await complete(**kwargs)
+
+    async def charge() -> dict[str, Any]:
+        return {"ok": True}
+
+    monkeypatch.setattr(store, "_complete", twice)
+    assert await store.run("c", "k", "fp", charge) == ({"ok": True}, False)
+    assert await store.run("c", "k", "fp", charge) == ({"ok": True}, True)
+    assert caplog.records == []

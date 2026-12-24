@@ -75,6 +75,8 @@ FAULTS = {
     "old-index-entry-deletes-a-claim": Fault(
         redis_state, "redis.call('ZREM', prefix .. 'idem:done', member)  -- an old entry", ""
     ),
+    # Found by reading.
+    "lost-key-is-not-reported": Fault(redis_state, "if not saved:", "if False:"),
 }
 
 

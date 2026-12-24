@@ -15,6 +15,7 @@ stop twice, before Redis runs the script and before the answer arrives.
 import argparse
 import asyncio
 import contextvars
+import logging
 import math
 import os
 import random
@@ -115,6 +116,8 @@ class Request:
     claim_lost: bool = False
     save_drops: int = 0
     save_ended_at: float | None = None
+    save_refused: bool = False  # the store heard that another request had taken the key
+    reported: bool = False  # and wrote it into the log
 
 
 @dataclass(eq=False)
@@ -150,6 +153,17 @@ class Slot:
 
 
 REQUEST: contextvars.ContextVar[Request] = contextvars.ContextVar("request")
+
+
+class _Reports(logging.Handler):
+    """Notes which request the store reported as a possible double charge."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if request := REQUEST.get(None):
+            request.reported = True
+
+
+redis_state.payment_log.addHandler(_Reports())
 
 # Redis would count real time. Its TTLs are taken over right after each script that sets one, so
 # that keys expire in virtual time and a slow computer changes nothing.
@@ -187,6 +201,7 @@ class Wire:
             finally:
                 if name == "save":
                     request.save_ended_at = self.world.loop.now
+            request.save_refused |= name == "save" and result == 0
             return result
 
         return call
@@ -542,6 +557,8 @@ class World:
         for request in self.requests:
             if self._alive(request) and not request.outcome:
                 self._break(f"request {request.number} never ends")
+            if self._alive(request) and request.save_refused and not request.reported:
+                self._break(f"the payment of request {request.number} is lost and nobody is told")
         self.log.append(f"{LEASE_S + 1} s pass")
         self.loop.advance(LEASE_S + 1, self._time_passed)
         newest = {(r.client, r.key): r.amount for r in self.requests}
