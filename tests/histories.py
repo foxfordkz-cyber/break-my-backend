@@ -22,6 +22,7 @@ import selectors
 import sys
 import time
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -204,6 +205,7 @@ class World:
     points: list[Point] = field(default_factory=list)
     requests: list[Request] = field(default_factory=list)
     charges: list[Charge] = field(default_factory=list)
+    tally: Counter[str] = field(default_factory=Counter)
     expires: dict[str, float] = field(default_factory=dict)  # Redis key -> virtual time
     log: list[str] = field(default_factory=list)
     broken: str = ""
@@ -302,6 +304,7 @@ class World:
             done = Charge(len(self.charges) + 1, request, asked_at, self._next_event())
             self._check_one_charge(done)
             self.charges.append(done)
+            self.tally["payments"] += 1
             self.log.append(
                 f"    payment {done.number}: the money moves for request {request.number}"
             )
@@ -338,6 +341,7 @@ class World:
             self._break(f"request {request.number} failed with {error!r}")
         else:
             request.outcome = f"{'replay of' if replayed else 'new'} payment {body['payment']}"
+            self.tally["replays"] += replayed
             self._check_answer(request, body, replayed)
         self.log.append(f"    request {request.number} ends: {request.outcome}")
 
@@ -348,34 +352,40 @@ class World:
         payer = (new.request.client, new.request.key)
         for old in reversed(self.charges):
             if (old.request.client, old.request.key) == payer:
-                if not self._may_charge_again(old, new):
+                if reason := self._exception(old, new):
+                    self.tally[f"charged again: {reason}"] += 1
+                else:
                     self._break(
                         f"payment {old.number} was charged again as payment {new.number}"
                         f" (request {old.request.number}, then request {new.request.number})"
                     )
                 return
 
-    def _may_charge_again(self, old: Charge, new: Charge) -> bool:
-        """The exceptions that docs/PROMISES.md names, and no others."""
-        if old.expired or old.lost:
-            return True
+    def _exception(self, old: Charge, new: Charge) -> str:
+        """Why docs/PROMISES.md allows a second charge here. Empty: it does not."""
+        if old.expired:
+            return "the key had expired"
+        if old.lost:
+            return "the store had lost its data"
         if old.saved is not None and old.saved < new.request.claimed:
-            return False
+            return ""
         if old.request.claim_lost or new.request.claim_lost:
-            return True  # Redis lost its data while the payment was open
+            return "the store had lost its data"
         if abs(old.request.claimed_at - new.request.claimed_at) < LEASE_S - 1e-6:
-            return False  # nobody may take a key during its lease, whatever else happened
+            return ""  # nobody may take a key during its lease, whatever else happened
         if self.slots[old.request.slot].life != old.request.life:
-            return True  # the worker died before it saved
+            return "a worker died before it saved"
         for charge in (old, new):
             end = self.loop.now if charge.answered_at is None else charge.answered_at
             if end - charge.asked_at > STEP_LIMIT_S:
-                return True  # the provider was too slow for the lease
+                return "the provider was slower than 10 s"
         if old.request.save_drops >= SAVE_TRIES:
-            return True  # Redis was away for every try
+            return "Redis was away for all four tries"
         if old.answered_at is None or old.request.save_ended_at is None:
-            return False
-        return old.request.save_ended_at - old.answered_at >= STEP_LIMIT_S - 0.01
+            return ""
+        if old.request.save_ended_at - old.answered_at >= STEP_LIMIT_S - 0.01:
+            return "Redis was away for 10 s"
+        return ""
 
     def _check_answer(self, request: Request, body: dict[str, Any], replayed: bool) -> None:
         if (body["client"], body["key"]) != (request.client, request.key):
@@ -594,21 +604,21 @@ def make_history(seed: int) -> list[Step]:
     rng = random.Random(seed)
 
     def payment(name: str) -> Step:
-        payer = rng.choices(range(len(PAYERS)), [8, 1, 2, 2])[0]
+        payer = rng.choices(range(len(PAYERS)), [10, 1, 2, 2])[0]
         return name, rng.randrange(2), payer, rng.choices([100, 200], [9, 1])[0]
 
     makers: list[Callable[[], Step]] = [
         lambda: payment("pay"),
         lambda: payment("start"),
         lambda: ("go", rng.randrange(4)),
+        lambda: ("wait", rng.choice([0.7, 6.1, 31, 31, 3601, 3601])),
     ]
-    weights = [3.0, 3.0, 6.0]
+    weights = [3.0, 3.0, 6.0, 2.0]
     faults: list[Callable[[], Step]] = [
         lambda: ("cancel", rng.randrange(4)),
         lambda: ("drop", rng.randrange(4)),
         lambda: ("decline", rng.randrange(4)),
         lambda: ("kill", rng.randrange(2)),
-        lambda: ("wait", rng.choice([0.7, 6.1, 31, 3601])),
         lambda: ("freeze", rng.randrange(2), rng.choice([6.1, 31])),
         lambda: ("jump", rng.randrange(2), rng.choice([-3700, -5, 5, 3700])),
         lambda: ("flush",),
@@ -619,8 +629,8 @@ def make_history(seed: int) -> list[Step]:
         makers.append(fault)
         weights.append(2.0)
     steps = [make() for make in rng.choices(makers, weights, k=rng.randint(3, 14))]
-    if rng.random() < 0.3:  # the clocks of two computers are never quite equal
-        steps.insert(0, ("jump", 1, rng.choice([-5, 5])))
+    if apart := rng.choice([-5, 0, 5]):  # the clocks of two computers are never quite equal
+        steps.insert(0, ("jump", 1, apart))
     return steps
 
 
@@ -652,13 +662,18 @@ class Failure:
         return "\n".join(lines + ["  " + line for line in self.log])
 
 
-def search(first: int, count: int, world: Callable[[], World]) -> Failure | None:
+def search(
+    first: int, count: int, new_world: Callable[[], World], tally: Counter[str] | None = None
+) -> Failure | None:
     """Play the histories first .. first+count-1. Return the first failure, made short."""
     for seed in range(first, first + count):
-        steps = make_history(seed)
-        if world().play(steps):
-            steps = shorten(steps, lambda s: bool(world().play(s)))
-            last = world()
+        steps, world = make_history(seed), new_world()
+        broken = world.play(steps)
+        if tally is not None:
+            tally.update(world.tally)
+        if broken:
+            steps = shorten(steps, lambda s: bool(new_world().play(s)))
+            last = new_world()
             promise = last.play(steps)
             return Failure(seed, steps, last.log, promise)
     return None
@@ -677,7 +692,8 @@ def main() -> int:
     url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
     redis = connect(url) if args.backend == "redis" else None
     began = time.perf_counter()
-    failure = search(args.first, args.count, lambda: World(redis))
+    tally: Counter[str] = Counter()
+    failure = search(args.first, args.count, lambda: World(redis), tally)
     took = time.perf_counter() - began
     if failure:
         print(failure)
@@ -686,6 +702,8 @@ def main() -> int:
     print(
         f"{args.backend}: {args.count} histories, seeds {args.first} to {last}: no promise broken"
     )
+    for what, times in tally.most_common():
+        print(f"{times:>9} {what}")
     print(f"{took:.1f} s")
     return 0
 
