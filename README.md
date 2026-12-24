@@ -87,6 +87,8 @@ uvicorn has a proxy setting of its own: it believes `X-Forwarded-For` from anybo
 from `127.0.0.1`, before the app sees the request. With `TRUST_PROXY` off a forged header then still
 gives a new rate-limit bucket and a new set of payment keys. The Dockerfile starts uvicorn with
 `--no-proxy-headers`. Add that flag to your own command too, also when you try it on your computer.
+The app itself reads `X-Forwarded-Proto`, for the address of a redirect, and only when `TRUST_PROXY`
+or `CLIENT_IP_HEADER` says that there is a proxy.
 
 ## State backends
 

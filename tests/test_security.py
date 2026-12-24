@@ -170,3 +170,19 @@ async def test_the_time_limit_ends_with_the_body(
     async with client_for(make_app(max_body_s=0.05)) as c:
         r = await c.post("/chaos/upstream", json={})
     assert r.status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("behind_proxy", "location"),
+    [("CF-Connecting-IP", "https://test/health"), ("", "http://test/health")],
+    ids=["behind a proxy", "no proxy"],
+)
+async def test_redirects_keep_https_only_behind_a_proxy(
+    make_app: Callable[..., FastAPI], behind_proxy: str, location: str
+) -> None:
+    # The proxy ends TLS, so the app sees http. uvicorn no longer reads X-Forwarded-Proto.
+    app = make_app(client_ip_header=behind_proxy)
+    async with client_for(app) as c:
+        r = await c.get("/health/", headers={"X-Forwarded-Proto": "https"})
+    assert r.status_code == 307
+    assert r.headers["location"] == location

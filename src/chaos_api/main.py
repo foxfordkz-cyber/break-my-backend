@@ -319,7 +319,11 @@ def create_app(
     app.state.redis = redis
     # Innermost, so CORS headers still reach a browser that gets a 413 or 415.
     app.add_middleware(
-        Guard, max_body_bytes=s.max_body_bytes, max_body_s=s.max_body_s, json_paths=JSON_PATHS
+        Guard,
+        max_body_bytes=s.max_body_bytes,
+        max_body_s=s.max_body_s,
+        json_paths=JSON_PATHS,
+        behind_proxy=s.trust_proxy or bool(s.client_ip_header),
     )
     app.add_middleware(
         CORSMiddleware,

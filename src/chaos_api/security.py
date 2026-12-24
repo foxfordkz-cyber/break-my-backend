@@ -24,12 +24,18 @@ def is_json(content_type: str) -> bool:
 
 class Guard:
     def __init__(
-        self, app: ASGIApp, max_body_bytes: int, max_body_s: float, json_paths: frozenset[str]
+        self,
+        app: ASGIApp,
+        max_body_bytes: int,
+        max_body_s: float,
+        json_paths: frozenset[str],
+        behind_proxy: bool,
     ) -> None:
         self.app = app
         self.max_body_bytes = max_body_bytes
         self.max_body_s = max_body_s
         self.json_paths = json_paths
+        self.behind_proxy = behind_proxy
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -61,6 +67,8 @@ class Guard:
             await send_secured({"type": "http.response.body", "body": body})
 
         headers = dict(scope["headers"])
+        if self.behind_proxy and headers.get(b"x-forwarded-proto") == b"https":
+            scope["scheme"] = "https"  # the proxy ends TLS; a redirect must not lead to http
         length = headers.get(b"content-length", b"")
         if length.isdigit() and int(length) > self.max_body_bytes:
             await reject(413, f"Request body is larger than {self.max_body_bytes} bytes")
