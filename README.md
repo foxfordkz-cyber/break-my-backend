@@ -67,7 +67,7 @@ Needs [uv](https://docs.astral.sh/uv/).
 ```bash
 git clone https://github.com/foxfordkz-cyber/break-my-backend && cd break-my-backend
 uv sync
-uv run uvicorn chaos_api.main:app --reload   # keeps running on http://127.0.0.1:8000
+uv run uvicorn chaos_api.main:app --reload --no-proxy-headers   # keeps running on http://127.0.0.1:8000
 ```
 
 The checks, in a second terminal:
@@ -97,7 +97,7 @@ needs no Redis and no trace collector, and loads neither client library.
 uvicorn has a proxy setting of its own: it believes `X-Forwarded-For` from anybody who connects
 from `127.0.0.1`, before the app sees the request. With `TRUST_PROXY` off a forged header then still
 gives a new rate-limit bucket and a new set of payment keys. The Dockerfile starts uvicorn with
-`--no-proxy-headers`. Add that flag to your own command too, also when you try it on your computer.
+`--no-proxy-headers`, and so does "Run locally". Keep that flag in a command of your own.
 The app itself reads `X-Forwarded-Proto`, for the address of a redirect, and only when `TRUST_PROXY`
 or `CLIENT_IP_HEADER` says that there is a proxy.
 
