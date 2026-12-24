@@ -23,7 +23,7 @@ import sys
 import time
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -619,7 +619,7 @@ def make_history(seed: int) -> list[Step]:
         lambda: ("drop", rng.randrange(4)),
         lambda: ("decline", rng.randrange(4)),
         lambda: ("kill", rng.randrange(2)),
-        lambda: ("freeze", rng.randrange(2), rng.choice([6.1, 31])),
+        lambda: ("freeze", rng.randrange(2), rng.choice([6.1, 31, 31, 31])),
         lambda: ("jump", rng.randrange(2), rng.choice([-3700, -5, 5, 3700])),
         lambda: ("flush",),
     ]
@@ -634,19 +634,23 @@ def make_history(seed: int) -> list[Step]:
     return steps
 
 
-def shorten(steps: list[Step], fails: Callable[[Sequence[Step]], bool]) -> list[Step]:
-    """Drop steps while the history still fails, until no single step can be dropped."""
-    size = len(steps)
-    while size >= 1:
-        at, dropped = 0, False
-        while at < len(steps):
-            shorter = steps[:at] + steps[at + size :]
-            if fails(shorter):
-                steps, dropped = shorter, True
-            else:
-                at += size
-        if not dropped or size > 1:
-            size = size // 2 if size > 1 else 0
+def shorten(steps: list[Step], fails: Callable[[list[Step]], bool]) -> list[Step]:
+    """Drop steps while the history still fails, until no step can be dropped.
+
+    ("go", 2) means the third waiting call, which is another one when an earlier step is gone.
+    So a step is also dropped together with a new number in one of the others.
+    """
+
+    def shorter() -> Iterator[list[Step]]:
+        rests = [steps[:at] + steps[at + 1 :] for at in range(len(steps))]
+        yield from rests
+        for rest in rests:
+            for at, (name, *_) in enumerate(rest):
+                if name in ("go", "drop", "cancel"):
+                    yield from ([*rest[:at], (name, n), *rest[at + 1 :]] for n in range(3))
+
+    while found := next((history for history in shorter() if fails(history)), None):
+        steps = found
     return steps
 
 
