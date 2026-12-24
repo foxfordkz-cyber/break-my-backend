@@ -63,6 +63,7 @@ class Settings:
     max_streams: int = 20
     stream_ttl_s: float = 60.0
     stream_interval_s: float = 1.0
+    stream_write_grace_s: float = 5.0  # for the last events of a stream whose client reads slowly
     upstream_timeout_s: float = 2.0
     # Set TRUST_PROXY=1 only behind a proxy that appends the client IP to X-Forwarded-For.
     trust_proxy: bool = field(default_factory=lambda: os.getenv("TRUST_PROXY") == "1")
@@ -148,18 +149,32 @@ class SlotStreamingResponse(StreamingResponse):
     are being written, the generator never starts and its `finally` never runs; if the
     client is gone while an event is being written, the suspended generator is closed only
     whenever the garbage collector finds it. Either way the slot stayed taken.
+
+    `max_s` ends a stream that can't end itself: the generator looks at its deadline only between
+    two writes, and a write to a client that stays connected but reads nothing never completes.
     """
 
     def __init__(
-        self, events: AsyncGenerator[str, None], release: Callable[[], None], **kwargs: Any
+        self,
+        events: AsyncGenerator[str, None],
+        release: Callable[[], None],
+        max_s: float,
+        **kwargs: Any,
     ) -> None:
         super().__init__(events, **kwargs)
         self.events = events
         self.release = release
+        self.max_s = max_s
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        limit = asyncio.timeout(self.max_s)
         try:
-            await super().__call__(scope, receive, send)
+            async with limit:
+                await super().__call__(scope, receive, send)
+        except TimeoutError:
+            if not limit.expired():
+                raise
+            # Nobody reads, so there is nobody to tell. The rest is up to the server.
         finally:
             self.release()
             await self.events.aclose()  # run the generator's cleanup now, not at GC
@@ -509,6 +524,7 @@ def create_app(
         return SlotStreamingResponse(
             events(),
             release,
+            max_s=s.stream_ttl_s + s.stream_interval_s + s.stream_write_grace_s,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache"},
         )

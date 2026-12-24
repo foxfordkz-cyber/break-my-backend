@@ -292,6 +292,11 @@ the slot when the response ends, whatever the reason. The leak depends on how th
 reports a lost client: uvicorn unblocks a stuck `send` itself, and the old code did not leak
 there when a client stopped reading, filled the write buffer and reset the connection.
 
+A client that stops reading and stays connected is another case. The write never completes, so
+the stream never got to its own 60 s check, while its slot was given to the next client: the cap
+counted 20 streams and more could run. Such a stream is now cut off after 66 s. The connection
+and its unread bytes stay with uvicorn until the client leaves, see "Limits and trade-offs".
+
 ### Load test
 
 `loadtest/locustfile.py` (Locust is a dev dependency only) has three scenarios: ten
@@ -422,9 +427,10 @@ GET /health  PASS    200 {'status': 'ok'}
   networks. Many people behind one NAT share those 50 keys.
 - **Client IP.** The limits are only as good as the address behind them; see "Client IP on
   Render". Everyone behind one NAT counts as one visitor.
-- **Slow headers and idle connections.** A client that never finishes its request headers holds
-  a connection, not a request. The app doesn't see it and uvicorn has no time limit for it. The
-  proxy in front has to close such connections.
+- **Slow headers and unread answers.** uvicorn has no time limit for a client that never finishes
+  its request headers, or that asks for many answers on one connection and reads none of them. Both
+  keep a connection, the second also a waiting request and about 64 KiB of answers. The app can't
+  close a connection, so the proxy in front has to.
 - **Streams are not capped per IP.** One client can open all 20 SSE slots. Each slot
   frees itself after 60 s, but a client that keeps reconnecting can keep them busy. The
   fix would be a small per-IP stream limit; it isn't added because a blocked stream is

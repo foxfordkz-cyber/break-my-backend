@@ -274,6 +274,36 @@ async def test_disconnect_during_a_stuck_write_frees_the_slot_at_once(
     assert sent.count("http.response.body") == (stuck_on == "http.response.body")
 
 
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+@pytest.mark.parametrize(
+    "stuck_on",
+    ["http.response.start", "http.response.body"],
+    ids=["before-first-event", "after-first-event"],
+)
+async def test_a_client_that_never_reads_cannot_outlive_the_ttl(
+    make_app: Callable[..., FastAPI], stuck_on: str, spec_version: str
+) -> None:
+    # The client stays connected but reads nothing, so the write never completes and the
+    # generator never gets back to its own deadline check. Its slot was given away after the TTL
+    # while the stream ran on: every minute 20 more streams, far above the cap.
+    app = make_app(stream_ttl_s=0.05, stream_write_grace_s=0.05)
+    sent: list[str] = []
+
+    async def receive() -> Message:
+        await asyncio.Event().wait()  # never disconnects
+        raise AssertionError("unreachable")
+
+    async def send(message: Message) -> None:
+        sent.append(message["type"])
+        if message["type"] == stuck_on:
+            await asyncio.Event().wait()  # this write never completes
+
+    async with asyncio.timeout(WAIT_S):
+        await app(stream_scope(spec_version), receive, send)
+    assert sent[-1] == stuck_on
+    assert app.state.chaos.streams == {}
+
+
 async def test_disconnect_before_headers_frees_the_slot_on_asgi_2_4(
     one_slot_app: Callable[..., FastAPI],
 ) -> None:
