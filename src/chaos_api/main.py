@@ -283,6 +283,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         yield
+        await payments.drain()  # a charge whose request is gone still has to save its result
         shutdown = getattr(provider, "shutdown", None)  # only the SDK's provider has one
         if shutdown is not None:
             shutdown()  # sends the spans still waiting in the batch

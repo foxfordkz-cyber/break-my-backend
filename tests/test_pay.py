@@ -124,7 +124,7 @@ async def test_failed_handler_is_not_stored_and_frees_the_lock(
         await store.run("c", "k", "fp", boom)
     assert await store.size() == 0
     if isinstance(store, IdempotencyStore):
-        assert store._locks == {}
+        assert store._running == {}
     # The retry runs again instead of waiting, and the failed try freed its slot in the cap.
     assert await asyncio.wait_for(store.run("c", "k", "fp", ok), 1) == ({"ok": True}, False)
 

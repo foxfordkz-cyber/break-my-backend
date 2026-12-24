@@ -264,7 +264,7 @@ class RedisIdempotencyStore:
         self._claim = redis.register_script(CLAIM)
         self._complete = redis.register_script(COMPLETE)
         self._abort = redis.register_script(ABORT)
-        self._pending_saves: set[asyncio.Task[None]] = set()
+        self._running: set[asyncio.Task[dict[str, Any]]] = set()
 
     async def size(self) -> int:
         return int(await self._redis.zcard(self._prefix + "idem:done"))
@@ -303,37 +303,46 @@ class RedisIdempotencyStore:
             if outcome == "too_many":
                 raise TooManyKeys(client)
             await asyncio.sleep(self._poll_s)  # pending: another request is charging this key
+        charge = asyncio.create_task(self._charge(member, owner, fingerprint, handler))
+        self._running.add(charge)  # the event loop itself keeps only a weak reference
+        charge.add_done_callback(self._running.discard)
+        return await asyncio.shield(charge), False
+
+    async def _charge(
+        self,
+        member: str,
+        owner: str,
+        fingerprint: str,
+        handler: Callable[[], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Charge and save the result. A task of its own, so it goes on when the request is
+        cancelled: the money may have moved already, and a retry has to find the result."""
         try:
             body = await handler()
-        except BaseException:
-            # Nothing is stored, so a retry runs again. Shielded: this also runs on cancel.
-            await asyncio.shield(self._abort(args=[self._prefix, member, owner]))
+        except Exception:
+            # The charge failed, so nothing is stored and a retry runs again. This does not catch
+            # a cancel, which here means that the worker stops: then nobody knows whether the
+            # money moved, and the key stays taken until the lease ends.
+            await self._abort(args=[self._prefix, member, owner])
             raise
-        save_args: list[str | int] = [
-            _t(self._clock()),
-            math.ceil(self._ttl_s * 1000),
-            owner,
-            self._max_keys,
-            self._prefix,
-            member,
-            fingerprint,
-            json.dumps(body),
-        ]
-        save_task = asyncio.create_task(self._save(save_args))
-        try:
-            await asyncio.shield(save_task)
-        except asyncio.CancelledError:
-            # The charge already ran; let the save finish so a retry replays instead of charging
-            # twice. Keep a strong reference until done and retrieve any background error.
-            self._pending_saves.add(save_task)
-            save_task.add_done_callback(self._finish_background_save)
-            raise
-        return body, False
+        await self._save(
+            [
+                _t(self._clock()),
+                math.ceil(self._ttl_s * 1000),
+                owner,
+                self._max_keys,
+                self._prefix,
+                member,
+                fingerprint,
+                json.dumps(body),
+            ]
+        )
+        return body
 
-    def _finish_background_save(self, task: asyncio.Task[None]) -> None:
-        self._pending_saves.discard(task)
-        if not task.cancelled():
-            task.exception()
+    async def drain(self) -> None:
+        """Wait for the charges that are under way, also those whose request is gone."""
+        if self._running:
+            await asyncio.wait(self._running)
 
     async def _save(self, args: list[str | int]) -> None:
         """Store a finished charge. The money has moved, so a lost connection is retried.
