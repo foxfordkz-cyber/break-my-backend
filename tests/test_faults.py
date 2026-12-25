@@ -42,6 +42,30 @@ async def test_upstream_timeout_is_504_and_opens_the_breaker(
     assert calls == 3  # the fourth request never reached the upstream
 
 
+async def test_slow_upstream_answering_after_timeout_is_504_and_opens_breaker(
+    make_app: Callable[..., FastAPI], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    async def answers_late(fail: bool, *_: object) -> None:
+        nonlocal calls
+        calls += 1
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            return  # upstream ignored cancellation and returned a late answer
+
+    monkeypatch.setattr(main, "simulated_upstream", answers_late)
+    async with client_for(make_app(upstream_timeout_s=0.01)) as c:
+        for _ in range(3):
+            r = await c.post("/chaos/upstream", json={})
+            assert r.status_code == 504
+        assert r.json()["breaker"]["state"] == "open"
+        r = await c.post("/chaos/upstream", json={})
+    assert r.status_code == 503
+    assert calls == 3
+
+
 async def test_slow_upstream_does_not_block_other_requests(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
