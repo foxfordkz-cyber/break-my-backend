@@ -142,6 +142,7 @@ BREAKER_MOVE = """
 local function move(hash, log, from, to, now)
   if from ~= to then
     redis.call('HSET', hash, 'state', to)
+    redis.call('HINCRBY', hash, 'gen', 1)
     redis.call('RPUSH', log, cjson.encode({from = from, to = to, at = now}))
     redis.call('LTRIM', log, -20, -1)
   end
@@ -151,8 +152,8 @@ end
 ADMIT = (
     BREAKER_MOVE
     + """
-local now, cooldown = tonumber(ARGV[1]), tonumber(ARGV[2])
-local saved = redis.call('HMGET', KEYS[1], 'state', 'opened_at', 'probe_until')
+local now, cooldown, probe_id = tonumber(ARGV[1]), tonumber(ARGV[2]), ARGV[3]
+local saved = redis.call('HMGET', KEYS[1], 'state', 'opened_at', 'probe_until', 'gen')
 local state = saved[1] or 'closed'
 if state == 'open' then
   local opened_at = tonumber(saved[2])
@@ -175,10 +176,11 @@ if state == 'half_open' then
     redis.call('HSET', KEYS[1], 'probe_until', tostring(lease))
   end
   if lease > now then return {'open', 1} end
-  redis.call('HSET', KEYS[1], 'probe_until', tostring(now + cooldown))
-  return {'probe'}
+  redis.call('HSET', KEYS[1], 'probe_until', tostring(now + cooldown), 'probe_id', probe_id)
+  local gen = redis.call('HGET', KEYS[1], 'gen') or '0'
+  return {'probe', gen}
 end
-return {'call'}
+return {'call', saved[4] or '0'}
 """
 )
 
@@ -186,11 +188,15 @@ RECORD = (
     BREAKER_MOVE
     + """
 local ok, probe, now, threshold = ARGV[1] == '1', ARGV[2] == '1', ARGV[3], tonumber(ARGV[4])
-local state = redis.call('HGET', KEYS[1], 'state') or 'closed'
+local call_gen, probe_id = ARGV[5], ARGV[6]
+local saved = redis.call('HMGET', KEYS[1], 'state', 'gen', 'probe_id')
+local state = saved[1] or 'closed'
+local cur_gen = saved[2] or '0'
 if probe then
-  redis.call('HDEL', KEYS[1], 'probe_until')
-elseif state ~= 'closed' then
-  return 0  -- started before the trip; only the probe decides now
+  if state ~= 'half_open' or saved[3] ~= probe_id then return 0 end
+  redis.call('HDEL', KEYS[1], 'probe_until', 'probe_id')
+elseif state ~= 'closed' or cur_gen ~= call_gen then
+  return 0  -- started before a state change; ignore stale result
 end
 if ok then
   redis.call('HSET', KEYS[1], 'failures', 0)
@@ -408,23 +414,36 @@ class RedisCircuitBreaker:
         return _state(await self._redis.hget(self._keys[0], "state"))
 
     async def call[T](self, fn: Callable[[], Awaitable[T]]) -> T:
+        probe_id = uuid.uuid4().hex
         decision, *rest = await self._admit(
-            keys=self._keys, args=[_t(self._clock()), _t(self.cooldown_s)]
+            keys=self._keys, args=[_t(self._clock()), _t(self.cooldown_s), probe_id]
         )
         if decision == "open":
             raise CircuitOpen(int(rest[0]))
         probe = decision == "probe"
+        gen = str(rest[0])
         ok = False
+        cancelled = False
         try:
             result = await fn()
             ok = True
             return result
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            # Also runs on cancellation, so a probe can't stay "in flight" past its lease.
-            args = ["1" if ok else "0", "1" if probe else "0", _t(self._clock())]
-            await asyncio.shield(
-                self._record(keys=self._keys, args=[*args, self.failure_threshold])
-            )
+            # A cancelled client while CLOSED is not an upstream failure; a cancelled probe
+            # still records so HALF_OPEN cannot wedge past its lease.
+            if probe or not cancelled:
+                args = [
+                    "1" if ok else "0",
+                    "1" if probe else "0",
+                    _t(self._clock()),
+                    self.failure_threshold,
+                    gen,
+                    probe_id,
+                ]
+                await asyncio.shield(self._record(keys=self._keys, args=args))
 
     async def snapshot(self) -> dict[str, Any]:
         state, failures = await self._redis.hmget(self._keys[0], ["state", "failures"])

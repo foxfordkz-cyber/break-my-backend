@@ -39,6 +39,7 @@ class CircuitBreaker:
         self.failures = 0
         self.opened_at = 0.0
         self.probe_in_flight = False
+        self._gen = 0
         self.transitions: deque[Transition] = deque(maxlen=20)
         # Guards the state fields. Held only while deciding and recording, never while
         # the upstream call runs, so a slow upstream does not serialize every request.
@@ -48,9 +49,10 @@ class CircuitBreaker:
         if to is not self.state:
             self.transitions.append(Transition(self.state, to, self._clock()))
             self.state = to
+            self._gen += 1
 
-    async def _admit(self) -> bool:
-        """Raise CircuitOpen if the call must not reach the upstream. Return True for a probe."""
+    async def _admit(self) -> tuple[bool, int]:
+        """Raise CircuitOpen if the call must not reach the upstream. Return (probe, gen)."""
         async with self._lock:
             if self.state is State.OPEN:
                 now = self._clock()
@@ -64,15 +66,15 @@ class CircuitBreaker:
                 if self.probe_in_flight:
                     raise CircuitOpen(1)
                 self.probe_in_flight = True
-                return True
-            return False
+                return True, self._gen
+            return False, self._gen
 
-    async def _record(self, ok: bool, probe: bool) -> None:
+    async def _record(self, ok: bool, probe: bool, gen: int) -> None:
         async with self._lock:
             if probe:
                 self.probe_in_flight = False
-            elif self.state is not State.CLOSED:
-                return  # started before the trip; only the probe decides now
+            elif self.state is not State.CLOSED or self._gen != gen:
+                return  # started before a state change; ignore stale result
             if ok:
                 self.failures = 0
                 self._move(State.CLOSED)
@@ -83,15 +85,21 @@ class CircuitBreaker:
                 self._move(State.OPEN)
 
     async def call[T](self, fn: Callable[[], Awaitable[T]]) -> T:
-        probe = await self._admit()
+        probe, gen = await self._admit()
         ok = False
+        cancelled = False
         try:
             result = await fn()
             ok = True
             return result
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            # Also runs on cancellation, so a probe can never stay "in flight" forever.
-            await self._record(ok, probe)
+            # A cancelled client while CLOSED is not an upstream failure; a cancelled probe
+            # still records so HALF_OPEN cannot wedge.
+            if probe or not cancelled:
+                await self._record(ok, probe, gen)
 
     async def current_state(self) -> State:
         return self.state

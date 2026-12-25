@@ -410,13 +410,16 @@ def create_app(
 
     @app.post("/chaos/upstream")
     async def upstream(body: UpstreamRequest) -> JSONResponse:
+        async def timed_upstream() -> None:
+            # A call that outlives the timeout is cancelled and counts as a breaker failure,
+            # even if the upstream catches cancellation and answers late.
+            async with asyncio.timeout(s.upstream_timeout_s) as cm:
+                await simulated_upstream(body.fail, tracer)
+            if cm.expired():
+                raise TimeoutError
+
         try:
-            # A call that outlives the timeout is cancelled and counts as a breaker failure.
-            await chaos.breaker.call(
-                lambda: asyncio.wait_for(
-                    simulated_upstream(body.fail, tracer), s.upstream_timeout_s
-                )
-            )
+            await chaos.breaker.call(timed_upstream)
         except CircuitOpen as exc:
             return JSONResponse(
                 {
