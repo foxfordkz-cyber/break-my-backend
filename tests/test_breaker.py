@@ -161,8 +161,9 @@ async def test_many_concurrent_requests_in_half_open_admit_exactly_one_probe(
         await breaker.call(broken)
     clock.advance(5)
 
-    entered, release = asyncio.Event(), asyncio.Event()
+    entered, release, all_rejected = asyncio.Event(), asyncio.Event(), asyncio.Event()
     calls = 0
+    rejected = 0
 
     async def slow_ok() -> str:
         nonlocal calls
@@ -172,13 +173,18 @@ async def test_many_concurrent_requests_in_half_open_admit_exactly_one_probe(
         return "ok"
 
     async def attempt() -> str:
+        nonlocal rejected
         try:
             return await breaker.call(slow_ok)
         except CircuitOpen:
+            rejected += 1
+            if rejected == 19:
+                all_rejected.set()
             return "open"
 
     tasks = [asyncio.create_task(attempt()) for _ in range(20)]
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), 5)
+    await asyncio.wait_for(all_rejected.wait(), 5)
     release.set()
     results = await asyncio.gather(*tasks)
     assert calls == 1
